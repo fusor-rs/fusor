@@ -3,13 +3,18 @@
 use crate::{
     context::Context,
     error::{Error, Result},
+    layout,
     workspace::Project,
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// Digits of the content hash in a release generation's name.
+const GENERATION_HASH_LENGTH: usize = 16;
 
 /// Held across the rename and by the dev server while it reads a file.
 /// Compilation runs outside it, so the last site stays responsive.
@@ -28,6 +33,62 @@ pub(crate) fn generation() -> Result<String> {
             .as_nanos(),
         std::process::id()
     ))
+}
+
+/// Names a build's generation by its files, so a build that changed none of
+/// them keeps its URLs, which a host can let browsers keep for good. Every
+/// staged reference to the `provisional` name is rewritten.
+pub(crate) fn name_by_content(staging: &Path, provisional: &str) -> Result {
+    let generated = layout::generated(staging, provisional);
+    let mut generated_files = files(&generated)?;
+    generated_files.sort();
+    let mut digest = Sha256::new();
+    for file in generated_files {
+        digest.update(
+            file.strip_prefix(&generated)?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        // The provisional name is unique to this build, so it is left out.
+        let contents = match String::from_utf8(fs::read(&file)?) {
+            Ok(text) => text.replace(provisional, "").into_bytes(),
+            Err(binary) => binary.into_bytes(),
+        };
+        digest.update((contents.len() as u64).to_le_bytes());
+        digest.update(contents);
+    }
+    let digest = format!("{:x}", digest.finalize());
+    let named = format!("g-{}", &digest[..GENERATION_HASH_LENGTH]);
+    let target = layout::generated(staging, &named);
+    // A retained previous generation of the same name holds the same files.
+    if target.exists() {
+        fs::remove_dir_all(&generated)?;
+    } else {
+        fs::rename(&generated, target)?;
+    }
+    for file in files(staging)? {
+        // Only text refers to a generation by name.
+        let Ok(text) = String::from_utf8(fs::read(&file)?) else {
+            continue;
+        };
+        if text.contains(provisional) {
+            fs::write(&file, text.replace(provisional, &named))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn files(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(files(&path)?);
+        } else {
+            found.push(path);
+        }
+    }
+    Ok(found)
 }
 
 /// A published symlink would escape the site root on some hosts.
@@ -112,7 +173,13 @@ mod tests {
         fs::create_dir_all(&site).unwrap();
         fs::write(site.join(layout::OUTPUT_MANIFEST), "{broken").unwrap();
         fs::write(site.join("index.html"), "previous").unwrap();
-        let publication = crate::pipeline::Publication::begin(&cx, &project, None).unwrap();
+        let publication = crate::pipeline::Publication::begin(
+            &cx,
+            &project,
+            crate::pipeline::BuildMode::Development,
+            None,
+        )
+        .unwrap();
         assert!(
             publication
                 .retain_previous()
@@ -129,6 +196,41 @@ mod tests {
         assert_eq!(
             fs::read_to_string(site.join("index.html")).unwrap(),
             "previous"
+        );
+    }
+
+    #[test]
+    fn a_generation_is_named_by_its_files_and_every_reference_follows_it() {
+        let root = std::env::temp_dir().join(format!("fusor-named-{}", generation().unwrap()));
+        let _cleanup = crate::transaction::Staging(root.clone());
+        let publish = |staging: &str, provisional: &str, module: &str| {
+            let staging = root.join(staging);
+            let generated = layout::generated(&staging, provisional);
+            fs::create_dir_all(&generated).unwrap();
+            let import = format!("import '/__fusor/{provisional}/{module}';");
+            fs::write(generated.join("app.js"), import).unwrap();
+            let script = format!("<script src=\"/__fusor/{provisional}/app.js\">");
+            fs::write(staging.join("index.html"), script).unwrap();
+            name_by_content(&staging, provisional).unwrap();
+            let named = fs::read_dir(staging.join(layout::GENERATED))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            (staging, named)
+        };
+        let (first, named) = publish("first", "g-1-1", "a.js");
+        let [name] = named.as_slice() else {
+            panic!("one generation is published, not {named:?}");
+        };
+        assert_eq!(publish("second", "g-2-2", "a.js").1, named);
+        assert_ne!(publish("third", "g-3-3", "b.js").1, named);
+        assert_eq!(
+            fs::read_to_string(first.join("index.html")).unwrap(),
+            format!("<script src=\"/__fusor/{name}/app.js\">")
+        );
+        assert_eq!(
+            fs::read_to_string(layout::generated(&first, name).join("app.js")).unwrap(),
+            format!("import '/__fusor/{name}/a.js';")
         );
     }
 

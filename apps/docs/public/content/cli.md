@@ -88,7 +88,9 @@ point at the HTML line they came from.
 
 `fusor build` compiles a release build into the configured output directory, `dist/` by
 default. `--debug` uses the debug profile. A failed build leaves the previous output in
-place.
+place. The JavaScript and Wasm go under `__fusor/`, in a folder named by a hash of their
+contents: a build that changed none of them keeps their URLs, so a host can let browsers
+cache that folder forever.
 
 Both need an existing `Cargo.lock` and never change it.
 

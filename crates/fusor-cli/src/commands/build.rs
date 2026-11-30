@@ -110,7 +110,7 @@ fn application(
     let bindgen = toolchain::bindgen::resolve()?;
     cx.reporter
         .note(format!("using wasm-bindgen at {}", bindgen.display()));
-    let publication = Publication::begin(cx, project, watched)?;
+    let publication = Publication::begin(cx, project, mode, watched)?;
     if dev {
         // A production build has no in-flight page to keep serving.
         publication.retain_previous()?;

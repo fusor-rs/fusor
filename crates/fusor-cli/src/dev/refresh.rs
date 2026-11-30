@@ -499,7 +499,12 @@ exit "$1"
             ];
             let mut watched = snapshot(&cx, &fixture.project, &Snapshot::new()).unwrap();
             let original_source = watched[&source];
-            let result = Publication::begin(&cx, &fixture.project, Some(&mut watched));
+            let result = Publication::begin(
+                &cx,
+                &fixture.project,
+                BuildMode::Development,
+                Some(&mut watched),
+            );
             match result {
                 Ok(_) => assert_eq!(exit_code, 0),
                 Err(error) => {

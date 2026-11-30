@@ -46,6 +46,7 @@ pub(crate) struct Publication<'a> {
     cx: &'a Context,
     project: &'a Project,
     pub generation: String,
+    mode: BuildMode,
     site: PathBuf,
     staging: PathBuf,
     generated: PathBuf,
@@ -84,9 +85,10 @@ impl<'a> Publication<'a> {
     pub fn begin(
         cx: &'a Context,
         project: &'a Project,
+        mode: BuildMode,
         watched: Option<&mut Snapshot>,
     ) -> Result<Self> {
-        let publication = Self::stage(cx, project, publish::generation()?, watched)?;
+        let publication = Self::stage(cx, project, publish::generation()?, mode, watched)?;
         std::fs::create_dir(publication.staging.join(layout::GENERATED))?;
         std::fs::create_dir(&publication.generated)?;
         Ok(publication)
@@ -100,7 +102,13 @@ impl<'a> Publication<'a> {
         generation: String,
         watched: &mut Snapshot,
     ) -> Result<Self> {
-        let publication = Self::stage(cx, project, generation, Some(watched))?;
+        let publication = Self::stage(
+            cx,
+            project,
+            generation,
+            BuildMode::Development,
+            Some(watched),
+        )?;
         publish::copy_tree(
             &publication.site.join(layout::GENERATED),
             &publication.staging.join(layout::GENERATED),
@@ -119,6 +127,7 @@ impl<'a> Publication<'a> {
         cx: &'a Context,
         project: &'a Project,
         generation: String,
+        mode: BuildMode,
         watched: Option<&mut Snapshot>,
     ) -> Result<Self> {
         project.validate_output(cx)?;
@@ -146,6 +155,7 @@ impl<'a> Publication<'a> {
             cx,
             project,
             generation,
+            mode,
             site,
             staging,
             generated,
@@ -205,9 +215,14 @@ impl<'a> Publication<'a> {
 
     /// Assets are copied again, after Cargo has run the build scripts that
     /// generate some of them; staging already had them for the refresh check.
+    /// Only a development generation keeps its unique name, which its
+    /// revisions and live-reload client go by.
     pub fn commit(self, manifest: &OutputManifest) -> Result {
         assets::copy(self.project, &self.staging)?;
         manifest.write(&self.staging)?;
+        if self.mode != BuildMode::Development {
+            publish::name_by_content(&self.staging, &self.generation)?;
+        }
         publish::publish(self.cx, self.project, &self.staging)
     }
 }

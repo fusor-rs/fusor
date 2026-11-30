@@ -7,6 +7,7 @@ use super::{
     html::{Page, head_start},
     islands::reject_javascript,
     manifest::{Delivery, OutputManifest},
+    publish::files,
     tailwind,
 };
 use crate::{
@@ -43,7 +44,7 @@ pub(crate) fn build(
     // Rendered before staging, so a failing renderer leaves the output as it was.
     let rendered = render(project, executable)?;
 
-    let publication = Publication::begin(cx, project, watched)?;
+    let publication = Publication::begin(cx, project, mode, watched)?;
     // A page loaded a moment ago still links the previous generation's stylesheet.
     publication.retain_previous()?;
     let prefix = publication.url_prefix();
@@ -140,19 +141,6 @@ fn publish(rendered: &Path, staging: &Path, head: &str) -> Result<usize> {
         }
     }
     Ok(documents)
-}
-
-fn files(directory: &Path) -> Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            found.extend(files(&path)?);
-        } else {
-            found.push(path);
-        }
-    }
-    Ok(found)
 }
 
 #[cfg(test)]

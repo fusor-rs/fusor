@@ -38,7 +38,7 @@ pub(crate) fn build(
     let bindgen = toolchain::bindgen::resolve()?;
     let (executable, native_registrations) = build_renderer(cx, project, mode)?;
 
-    let publication = Publication::begin(cx, project, watched)?;
+    let publication = Publication::begin(cx, project, mode, watched)?;
     // A page holds props and markup from the generation it was served; pairing
     // them with new code is worse than a missing asset.
     publication.retain_previous()?;
