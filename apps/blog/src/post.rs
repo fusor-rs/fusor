@@ -12,6 +12,9 @@ use std::{
 };
 
 const FENCE: &str = "+++\n";
+/// The file extensions of a figure that plays as a video.
+const VIDEO_EXTENSIONS: [&str; 2] = [".mp4", ".webm"];
+const IMAGE_ALONE: &str = "an image or a video stands alone in its own paragraph";
 const MONTHS: [&str; 12] = [
     "January",
     "February",
@@ -68,8 +71,8 @@ impl Post {
         }
     }
 
-    /// Every image the post shows, as a path under `public/`.
-    fn images(&self) -> impl Iterator<Item = &str> {
+    /// Every image and video the post shows, as a path under `public/`.
+    fn files(&self) -> impl Iterator<Item = &str> {
         self.banner
             .iter()
             .map(|banner| banner.image.as_str())
@@ -78,6 +81,10 @@ impl Post {
                     .iter()
                     .filter_map(|author| author.avatar.as_deref()),
             )
+            .chain(self.blocks.iter().filter_map(|block| match block {
+                Block::Figure(figure) => Some(figure.file.as_str()),
+                _ => None,
+            }))
     }
 }
 
@@ -160,7 +167,26 @@ pub enum Block {
     BulletList(Vec<Vec<Span>>),
     NumberedList(Vec<Vec<Span>>),
     Code(String),
+    Figure(Figure),
     Rule,
+}
+
+/// An image or a video between paragraphs, from a file under `public/`.
+#[derive(Clone, PartialEq)]
+pub struct Figure {
+    pub media: Media,
+    pub file: String,
+    /// What it shows, for people who cannot see it.
+    pub alt: String,
+    /// The Markdown title, shown beneath it.
+    pub caption: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Media {
+    Image,
+    /// Plays muted in a loop, as a GIF would, with controls.
+    Video,
 }
 
 /// Inline text in one style; styles do not nest.
@@ -174,7 +200,7 @@ pub enum Span {
 }
 
 /// Every post in the blog's `posts/`, newest first, with the authors it names
-/// from `authors.toml` and the images it shows found under `public/`.
+/// from `authors.toml` and the images and videos it shows found under `public/`.
 pub fn read_all(blog: &Path) -> Result<Vec<Post>, Box<dyn Error>> {
     // Git keeps no empty directory, so posts/ is absent until the first post.
     let entries = match fs::read_dir(blog.join("posts")) {
@@ -194,10 +220,10 @@ pub fn read_all(blog: &Path) -> Result<Vec<Post>, Box<dyn Error>> {
         let source = fs::read_to_string(&path)?;
         let post = parse(slug(&path)?, &source, &authors)
             .map_err(|(line, message)| format!("{}:{line}: {message}", path.display()))?;
-        for image in post.images() {
-            if !inside_public(image) || !blog.join("public").join(image).is_file() {
+        for file in post.files() {
+            if !inside_public(file) || !blog.join("public").join(file).is_file() {
                 return Err(format!(
-                    "{}: the image {image} is not a file under public/, such as banners/first-post.png",
+                    "{}: {file} is not a file under public/, such as banners/first-post.png",
                     path.display()
                 )
                 .into());
@@ -209,7 +235,7 @@ pub fn read_all(blog: &Path) -> Result<Vec<Post>, Box<dyn Error>> {
     Ok(posts)
 }
 
-/// Whether an image path stays inside `public/`, which is published beside the pages.
+/// Whether a file's path stays inside `public/`, which is published beside the pages.
 fn inside_public(path: &str) -> bool {
     !path.is_empty()
         && Path::new(path)
@@ -330,7 +356,7 @@ impl<'a> Reader<'a> {
         let mut blocks = Vec::new();
         while let Some((event, range)) = self.events.next() {
             blocks.push(match event {
-                Event::Start(Tag::Paragraph) => Block::Paragraph(self.inline(TagEnd::Paragraph)?),
+                Event::Start(Tag::Paragraph) => self.paragraph()?,
                 Event::Start(Tag::Heading { level, .. }) => {
                     let text = self.inline(TagEnd::Heading(level))?;
                     let anchor = self.anchor(&text);
@@ -363,6 +389,46 @@ impl<'a> Reader<'a> {
             });
         }
         Ok(blocks)
+    }
+
+    /// A paragraph of text, or the figure of one that holds only an image.
+    fn paragraph(&mut self) -> Result<Block, Problem> {
+        let image = self
+            .events
+            .next_if(|(event, _)| matches!(event, Event::Start(Tag::Image { .. })));
+        let Some((
+            Event::Start(Tag::Image {
+                dest_url, title, ..
+            }),
+            range,
+        )) = image
+        else {
+            return Ok(Block::Paragraph(self.inline(TagEnd::Paragraph)?));
+        };
+        let alt = self.plain(TagEnd::Image)?;
+        if alt.is_empty() {
+            return Err(self.problem(
+                &range,
+                "say what it shows between the brackets, for people who cannot see it",
+            ));
+        }
+        if !matches!(self.next()?.0, Event::End(TagEnd::Paragraph)) {
+            return Err(self.problem(&range, IMAGE_ALONE));
+        }
+        let media = if VIDEO_EXTENSIONS
+            .iter()
+            .any(|extension| dest_url.ends_with(extension))
+        {
+            Media::Video
+        } else {
+            Media::Image
+        };
+        Ok(Block::Figure(Figure {
+            media,
+            file: dest_url.into_string(),
+            alt,
+            caption: (!title.is_empty()).then(|| title.into_string()),
+        }))
     }
 
     fn quote(&mut self, range: &Range<usize>) -> Result<Block, Problem> {
@@ -431,7 +497,7 @@ impl<'a> Reader<'a> {
                     text: self.plain(TagEnd::Link)?,
                 },
                 Event::Start(Tag::Image { .. }) => {
-                    return Err(self.problem(&range, "posts cannot contain images yet"));
+                    return Err(self.problem(&range, IMAGE_ALONE));
                 }
                 Event::Start(Tag::List(_)) => {
                     return Err(self.problem(&range, "lists cannot be nested"));
@@ -530,7 +596,8 @@ mod tests {
         let post = post(
             "Write the **interface** in *HTML* and [keep](https://fusor.build) `Rust`\nnearby.\n\n\
              ## Why HTML\n\n### Why HTML\n\n> Less to learn.\n\n- one\n- *two*\n\n1. first\n\n\
-             ```rust\nlet x = 1;\n```\n\n---\n",
+             ```rust\nlet x = 1;\n```\n\n![A phone](media/phone.png)\n\n\
+             ![It rings](media/ring.mp4 \"Rings at eight.\")\n\n---\n",
         )
         .unwrap();
         assert_eq!(post.title, "First");
@@ -569,6 +636,18 @@ mod tests {
                     ]),
                     Block::NumberedList(vec![vec![text("first")]]),
                     Block::Code("let x = 1;\n".to_owned()),
+                    Block::Figure(Figure {
+                        media: Media::Image,
+                        file: "media/phone.png".to_owned(),
+                        alt: "A phone".to_owned(),
+                        caption: None,
+                    }),
+                    Block::Figure(Figure {
+                        media: Media::Video,
+                        file: "media/ring.mp4".to_owned(),
+                        alt: "It rings".to_owned(),
+                        caption: Some("Rings at eight.".to_owned()),
+                    }),
                     Block::Rule,
                 ]
         );
@@ -583,11 +662,9 @@ mod tests {
                 9,
                 "posts cannot contain raw HTML",
             ),
-            (
-                "A ![logo](logo.png)\n",
-                7,
-                "posts cannot contain images yet",
-            ),
+            ("A ![logo](logo.png)\n", 7, IMAGE_ALONE),
+            ("![logo](logo.png) beside text\n", 7, IMAGE_ALONE),
+            ("![](logo.png)\n", 7, "say what it shows"),
             ("**bold [link](/)**\n", 7, "formatting cannot be nested"),
             ("- one\n  - nested\n", 8, "lists cannot be nested"),
             ("> one\n>\n> two\n", 7, "a quote holds one paragraph"),

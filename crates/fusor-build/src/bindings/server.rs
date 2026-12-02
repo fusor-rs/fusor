@@ -79,10 +79,13 @@ fn construct_child(
         quote! { try_child_with_children }
     };
     let writer = into.then(|| quote! { , __fusor_writer });
-    let convert = quote! { |error| {
-        use ::fusor_server::InputErrorDiagnostic as _;
-        ::fusor_server::InputError(error).diagnostic(stringify!(#ty))
-    } };
+    let convert = quote! {
+        #[allow(unreachable_code, reason = "an infallible component's error type is uninhabited")]
+        |error| {
+            use ::fusor_server::InputErrorDiagnostic as _;
+            ::fusor_server::InputError(error).diagnostic(stringify!(#ty))
+        }
+    };
     let construct = super::emit::construct_inputs(ty.span(), ty, setters, convert);
     quote_spanned! {ty.span()=> __fusor_context.#method(|owner| {
         #construct

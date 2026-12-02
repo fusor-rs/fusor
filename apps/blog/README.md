@@ -46,11 +46,26 @@ The title is the post's only top heading, so the body uses `##` and `###`.
 The list shows posts newest first.
 
 The body may contain paragraphs, `##` and `###` headings, bold, italics,
-inline code, links, bulleted and numbered lists, quotes, fenced code and
-horizontal rules. A list item and a quote each hold one paragraph, and
-formatting does not nest. Markdown the blog cannot render faithfully, such as
-raw HTML, images, nested lists or a link inside bold text, stops the build with
-the file and line, so nothing you write silently disappears.
+inline code, links, bulleted and numbered lists, quotes, fenced code,
+horizontal rules and figures. A list item and a quote each hold one paragraph,
+and formatting does not nest. Markdown the blog cannot render faithfully, such
+as raw HTML, an image inside a line of text, nested lists or a link inside bold
+text, stops the build with the file and line, so nothing you write silently
+disappears.
+
+A figure is an image or a video alone in its own paragraph:
+
+```markdown
+![A phone's lock screen with one notification](media/first-post/lock-screen.png)
+
+![The app opens on the reminder that rang](media/first-post/opens.mp4 "A tap opens the reminder.")
+```
+
+The text between the brackets says what it shows, for people who cannot see
+it, and is required. The text in quotes is optional and becomes the caption
+beneath. A file ending in `.mp4` or `.webm` is a video: it plays muted in a
+loop, as a GIF would, with controls. The file lives under `public/`, like a
+banner, and a missing one stops the build.
 
 ## Preview it
 

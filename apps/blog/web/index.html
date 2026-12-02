@@ -122,6 +122,18 @@
                 <Case pattern="Block::BulletList(items)"><ul><ForEach items="{{ numbered(&items.get()) }}" key="{{ |(index, _)| *index }}" item="entry"><li><Inline spans="{{ entry.get().1 }}"></Inline></li></ForEach></ul></Case>
                 <Case pattern="Block::NumberedList(items)"><ol><ForEach items="{{ numbered(&items.get()) }}" key="{{ |(index, _)| *index }}" item="entry"><li><Inline spans="{{ entry.get().1 }}"></Inline></li></ForEach></ol></Case>
                 <Case pattern="Block::Code(code)"><pre><code>{{ code.get() }}</code></pre></Case>
+                <Case pattern="Block::Figure(figure)">
+                  <figure>
+                    <Match value="{{ figure.get().media }}">
+                      <Case pattern="Media::Image"><img src="{{ asset(&figure.get().file) }}" alt="{{ figure.get().alt }}"></Case>
+                      <Case pattern="Media::Video"><video src="{{ asset(&figure.get().file) }}" aria-label="{{ figure.get().alt }}" autoplay loop muted playsinline controls></video></Case>
+                    </Match>
+                    <Match value="{{ figure.get().caption.clone() }}">
+                      <Case pattern="Some(caption)"><figcaption>{{ caption.get() }}</figcaption></Case>
+                      <Case pattern="None"></Case>
+                    </Match>
+                  </figure>
+                </Case>
                 <Case pattern="Block::Rule"><hr></Case>
               </Match>
               </div>
