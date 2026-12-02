@@ -5,7 +5,7 @@ mod post;
 
 use fusor::prelude::*;
 use fusor_server::{Context, Render};
-use post::{Banner, Block, Post, Span};
+use post::{Banner, Block, Media, Post, Span};
 use std::{env, error::Error, fs, path::Path};
 
 const BASE: &str = env!("FUSOR_BASE_PATH");
@@ -167,10 +167,12 @@ mod tests {
     /// post's front matter ends with `banner`.
     fn blog(name: &str, banner: &str) -> PathBuf {
         let blog = env::temp_dir().join(format!("fusor-blog-{name}-{}", std::process::id()));
-        for directory in ["posts", "public/banners", "public/authors"] {
+        for directory in ["posts", "public/banners", "public/authors", "public/media"] {
             fs::create_dir_all(blog.join(directory)).unwrap();
         }
         fs::write(blog.join("public/banners/first-post.png"), "image").unwrap();
+        fs::write(blog.join("public/media/phone.png"), "image").unwrap();
+        fs::write(blog.join("public/media/ring.mp4"), "video").unwrap();
         fs::write(blog.join("public/authors/ana.jpg"), "image").unwrap();
         fs::write(
             blog.join("authors.toml"),
@@ -183,7 +185,8 @@ mod tests {
             format!(
                 "+++\ntitle = \"Tools & <things>\"\ndate = 2026-10-20\nsummary = \"Why a < b.\"\n\
                  authors = [\"ana\", \"ben\"]\n{banner}\n+++\n\
-                 ## Why HTML\n\nRead [the docs](/docs/) and keep `x < y`.\n"
+                 ## Why HTML\n\nRead [the docs](/docs/) and keep `x < y`.\n\n\
+                 ![Phone & case](media/phone.png \"In your hand.\")\n\n![It rings](media/ring.mp4)\n"
             ),
         )
         .unwrap();
@@ -211,6 +214,9 @@ mod tests {
             "id=\"why-html\"",
             ">the docs</a>",
             "x &lt; y</code>",
+            "alt=\"Phone &amp; case\" src=\"/blog/media/phone.png\">",
+            ">In your hand.</figcaption>",
+            "muted=\"\" playsinline=\"\" aria-label=\"It rings\" src=\"/blog/media/ring.mp4\"></video>",
             "name=\"twitter:card\" content=\"summary_large_image\"",
             "property=\"og:image\" content=\"https://fusor.build/blog/banners/first-post.png\"",
             "property=\"og:image:alt\" content=\"A &lt;title&gt; tag\"",
@@ -259,7 +265,7 @@ mod tests {
         let error = post::read_all(&blog).map(drop).unwrap_err().to_string();
         fs::remove_dir_all(&blog).unwrap();
         assert!(
-            error.contains("the image banners/missing.png is not a file under public/"),
+            error.contains(": banners/missing.png is not a file under public/"),
             "{error}"
         );
     }

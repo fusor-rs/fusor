@@ -355,6 +355,16 @@
   --tw-prose-bullets: var(--color-ink-faint);
   --tw-prose-counters: var(--color-ink-faint);
   --tw-prose-hr: var(--color-hairline);
+  --tw-prose-captions: var(--color-ink-faint);
+}
+
+.prose :where(figure) :where(img, video) {
+  @apply w-full rounded-2xl;
+  box-shadow: 0 0 0 1px var(--color-hairline);
+}
+
+.prose :where(figcaption) {
+  text-align: center;
 }
 
 /* Inline code is set apart by its typeface, without the plugin's backticks. */
