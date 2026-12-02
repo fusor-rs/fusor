@@ -347,7 +347,9 @@ fn non_css_assets(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::sources::{Snapshot, snapshot};
+    use super::super::sources::Snapshot;
+    #[cfg(unix)]
+    use super::super::sources::snapshot;
     use super::*;
 
     struct RefreshFixture {
