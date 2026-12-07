@@ -1,0 +1,398 @@
+{
+  "schemaVersion": 1,
+  "sourceSha256": "d8f9022886de3007fd000fe18877aec4c27665a84f5995854e863b9dd2e4dab6",
+  "cargoReceipt": {
+    "schema": 2,
+    "nativeSsr": {
+      "fusor": "/Users/andrespirela/workspace/andreespirela/rust-front/target/release/ssr",
+      "leptos": "/Users/andrespirela/workspace/andreespirela/rust-front/benchmarks/workloads/leptos/target/release/ssr"
+    },
+    "toolchain": {
+      "fusor": {
+        "version": "0.1.11",
+        "wasmBindgen": "0.2.117",
+        "wasmOpt": {
+          "version": "wasm-opt version 132 (version_132)",
+          "flags": [
+            "-O3",
+            "--enable-bulk-memory",
+            "--enable-reference-types",
+            "--enable-multivalue",
+            "--enable-sign-ext",
+            "--enable-nontrapping-float-to-int"
+          ]
+        },
+        "wasmNameSection": "removed"
+      },
+      "leptos": {
+        "leptos": "0.8.20",
+        "wasmBindgen": "0.2.117",
+        "wasmOpt": {
+          "version": "wasm-opt version 132 (version_132)",
+          "flags": [
+            "-O3",
+            "--enable-bulk-memory",
+            "--enable-reference-types",
+            "--enable-multivalue",
+            "--enable-sign-ext",
+            "--enable-nontrapping-float-to-int"
+          ]
+        },
+        "wasmNameSection": "removed",
+        "profile": "release: opt-level=3, lto=true, codegen-units=1, panic=abort"
+      }
+    }
+  },
+  "artifacts": [
+    {
+      "path": "benchmarks/dist/build.json",
+      "bytes": 1208,
+      "sha256": "c37e134c4149fdae81010b5a06157d11a79c5500e660ff75cc57b034b04cba3f"
+    },
+    {
+      "path": "benchmarks/dist/leptos/common.js",
+      "bytes": 484,
+      "sha256": "fc06de4038976fd1ab62b7e06caeb67397dea9cd118b0a6750547a25f52d0a41"
+    },
+    {
+      "path": "benchmarks/dist/leptos/hello/index.html",
+      "bytes": 277,
+      "sha256": "ae7652301e27c6b7a28083ac9926419e2759f213c4fb325c86c2ba277aae3e7f"
+    },
+    {
+      "path": "benchmarks/dist/leptos/hello/pkg/app.d.ts",
+      "bytes": 4141,
+      "sha256": "87961fe57f207babf7178f317067170157791be50e190bad7ae4a95e8cf47461"
+    },
+    {
+      "path": "benchmarks/dist/leptos/hello/pkg/app.js",
+      "bytes": 22643,
+      "sha256": "689470194260707e8f58f62483d50b5c2ff149be9ed1fb3c1cd9b8acd5c5393b"
+    },
+    {
+      "path": "benchmarks/dist/leptos/hello/pkg/app_bg.wasm",
+      "bytes": 56992,
+      "sha256": "07050d67977a10c829a3412c07f34d3364ee4563ad1e02ab0afa77329820b90a"
+    },
+    {
+      "path": "benchmarks/dist/leptos/hello/pkg/app_bg.wasm.d.ts",
+      "bytes": 2191,
+      "sha256": "f11e4a2e787906614608c770e0a743c24ae3cc68b54bce2263eae37d356f0f77"
+    },
+    {
+      "path": "benchmarks/dist/leptos/index.html",
+      "bytes": 651,
+      "sha256": "6d61c2a8322a32959feb0e862123cd6a5a5bea4ddd5450f5f8c79fa4f51b9521"
+    },
+    {
+      "path": "benchmarks/dist/leptos/pkg/app.d.ts",
+      "bytes": 5830,
+      "sha256": "2d36fee5503a089cf9529485ccc0048ab15eb9d958aba4af198ca0b0fd70e42f"
+    },
+    {
+      "path": "benchmarks/dist/leptos/pkg/app.js",
+      "bytes": 32667,
+      "sha256": "c998514f25732a13c97d482baa255b84d1e8082aa84bdca1eaf70a4f51538366"
+    },
+    {
+      "path": "benchmarks/dist/leptos/pkg/app_bg.wasm",
+      "bytes": 167611,
+      "sha256": "a0dc75112794e600638d945070366eb9e3b5616f6905726df96897f35d8e66aa"
+    },
+    {
+      "path": "benchmarks/dist/leptos/pkg/app_bg.wasm.d.ts",
+      "bytes": 3048,
+      "sha256": "106077d6b7c30b26985c646bd781342c1a8655c0565cb9aa235288b196d3ff6a"
+    },
+    {
+      "path": "benchmarks/dist/leptos/todo/index.html",
+      "bytes": 275,
+      "sha256": "64398527fd7cb9614537d00ae15d21cb3748cfcead51528177b0417425fc412a"
+    },
+    {
+      "path": "benchmarks/dist/leptos/todo/pkg/app.d.ts",
+      "bytes": 4598,
+      "sha256": "acb1c29bdff866d3b80f95dd4cb09bfa9c231f79c76d1ec6a5dc8c937f2c8739"
+    },
+    {
+      "path": "benchmarks/dist/leptos/todo/pkg/app.js",
+      "bytes": 30364,
+      "sha256": "542ba87d4c84e8ca72ee81a7cb82f7c98aef345346354b36166306faa7263591"
+    },
+    {
+      "path": "benchmarks/dist/leptos/todo/pkg/app_bg.wasm",
+      "bytes": 177926,
+      "sha256": "cb7e753bb90712d7d42170f473b2defcf56d059717ae0e9336c293fd29c370cd"
+    },
+    {
+      "path": "benchmarks/dist/leptos/todo/pkg/app_bg.wasm.d.ts",
+      "bytes": 2648,
+      "sha256": "e8cbd5807e4b37baca5a7419222607d2a5642f51dd4d325748a896e7f9149b02"
+    },
+    {
+      "path": "benchmarks/dist/preact/assets/index-BR2pIli5.js",
+      "bytes": 21323,
+      "sha256": "340f219c541f49aa20f5aa430435c03fec589a1be10b5cf8f1fc8c3f13c390ae"
+    },
+    {
+      "path": "benchmarks/dist/preact/hello/assets/index-CZNPUv8u.js",
+      "bytes": 11438,
+      "sha256": "5d4f59a7831495a8c6481ffb8d3b0fa0d9b7503e48eab902f7a6244dc811d7a1"
+    },
+    {
+      "path": "benchmarks/dist/preact/hello/index.html",
+      "bytes": 305,
+      "sha256": "c10cdbafbcba8bed9ca200dca99f6cfc54a966f5f778d8ab3610ab52abf2d486"
+    },
+    {
+      "path": "benchmarks/dist/preact/index.html",
+      "bytes": 299,
+      "sha256": "bfc63f933eb606a7b8f0b61597613d75333d99fda647d4db6e1801c04f6d5f90"
+    },
+    {
+      "path": "benchmarks/dist/preact/todo/assets/index-TLPRZ8Up.js",
+      "bytes": 14853,
+      "sha256": "118c893f4271ccde9cc97c8b47f13b17a1ccb62fa3dc26170ee059852c871023"
+    },
+    {
+      "path": "benchmarks/dist/preact/todo/index.html",
+      "bytes": 303,
+      "sha256": "374a8bb0643b8475973c2cd0e64d89170301c68d6219b0f4aa0878de1994081a"
+    },
+    {
+      "path": "benchmarks/dist/react/assets/index-BG2gXAtA.js",
+      "bytes": 222482,
+      "sha256": "16958c3a6be96b0ebc1a3b367eecd2a1ff07662ec5c2f794e2632d98cdf8473a"
+    },
+    {
+      "path": "benchmarks/dist/react/hello/assets/index-Dqcy6bvd.js",
+      "bytes": 219561,
+      "sha256": "e08ba294beab43e8cfa8b8ff0a27213f42e942d2a05886929430e8d20f6e5a3b"
+    },
+    {
+      "path": "benchmarks/dist/react/hello/index.html",
+      "bytes": 303,
+      "sha256": "2c67d0ad0e1afb6c555d7a54d358c21538517a3b5d96eee569c6d3a639299079"
+    },
+    {
+      "path": "benchmarks/dist/react/index.html",
+      "bytes": 297,
+      "sha256": "8c9f4a03675af3d28692e24a053018314acd3831d1ed47ace52e7e13ceb89a53"
+    },
+    {
+      "path": "benchmarks/dist/react/todo/assets/index-C5RF3EzQ.js",
+      "bytes": 221245,
+      "sha256": "1da334087554e0be443e5584a519a8e302c16d7df80b6871b97e38aceaf20e7d"
+    },
+    {
+      "path": "benchmarks/dist/react/todo/index.html",
+      "bytes": 301,
+      "sha256": "68fe9e8eb7032d2eebd8b092b0f6a5638bf618dc382e5eddf39d40f07e0953f6"
+    },
+    {
+      "path": "benchmarks/dist/server/preact/render.js",
+      "bytes": 1853,
+      "sha256": "70b0df9e2094986cc9f19b7fb77108fd368ca153cecac930bdfaf2c2b9c8f634"
+    },
+    {
+      "path": "benchmarks/dist/server/react/render.js",
+      "bytes": 1919,
+      "sha256": "b23eb655d167962839c15be4526b5928ab6e67326e0eb0ab90c38358640fa34b"
+    },
+    {
+      "path": "benchmarks/dist/server/solid/render.js",
+      "bytes": 1673,
+      "sha256": "d895de694f3fece57ff95ee53a947cc050266ccccdbda4409d2934dfc43f5211"
+    },
+    {
+      "path": "benchmarks/dist/server/svelte/render.js",
+      "bytes": 14103,
+      "sha256": "847e291e9a5b7bfbd6b4c7a5b64af34a4747bdfe03c94d80d658348dfc6914d0"
+    },
+    {
+      "path": "benchmarks/dist/server/vue/render.js",
+      "bytes": 1584,
+      "sha256": "68b2f045fb39daa32fb18b615cea8a1c3961217f7a3cda5b4e3763553529c623"
+    },
+    {
+      "path": "benchmarks/dist/solid/assets/index-C733GOVx.js",
+      "bytes": 14861,
+      "sha256": "84906bbd8ae7df7131a4f67f106c1412c2e9c6f72e6e72d420caf5a47c240de2"
+    },
+    {
+      "path": "benchmarks/dist/solid/hello/assets/index-BwACtK4S.js",
+      "bytes": 9768,
+      "sha256": "4239a71544cd12df95df11cadf371123be492da324fb70be6b3ee486715c33f6"
+    },
+    {
+      "path": "benchmarks/dist/solid/hello/index.html",
+      "bytes": 303,
+      "sha256": "9163926c1ea3c98f63b49a8a047e0a37b28fb2cfed4ed970c7cc6c55bea5b315"
+    },
+    {
+      "path": "benchmarks/dist/solid/index.html",
+      "bytes": 297,
+      "sha256": "aae04851e872f4a79a6229106ed4b2fd5b583cc1cf4809d5c6656e3ffdfac8fc"
+    },
+    {
+      "path": "benchmarks/dist/solid/todo/assets/index-CfL7crEc.js",
+      "bytes": 17125,
+      "sha256": "887c25cfc5ccae968b4e2f99410df8652a6561dc1f3ff18ad7bed18770ca648e"
+    },
+    {
+      "path": "benchmarks/dist/solid/todo/index.html",
+      "bytes": 301,
+      "sha256": "a2a25455430977e6b742e7241fcfe1c30b33d104a6c3fdb7e1f59cb2f7a6194f"
+    },
+    {
+      "path": "benchmarks/dist/svelte/assets/index-CVq1nB45.js",
+      "bytes": 37697,
+      "sha256": "cb263cbed34ad7d7b3ed58c233907bde24c64a265e34649b4425e7b1adb2e1c4"
+    },
+    {
+      "path": "benchmarks/dist/svelte/hello/assets/index-CMmBY3cH.js",
+      "bytes": 22790,
+      "sha256": "1e6a6c96d9d28edea4f353cbae88bd675e0ceb45ab6fb0d99d82ebab2426cabd"
+    },
+    {
+      "path": "benchmarks/dist/svelte/hello/index.html",
+      "bytes": 305,
+      "sha256": "ed9f33c9684c5107a711272f9310896d74996c440e3e8c8356819461c9bce4e4"
+    },
+    {
+      "path": "benchmarks/dist/svelte/index.html",
+      "bytes": 299,
+      "sha256": "5caad0804c71b5ad65739a9beae7d5da758b11fc35610a857287611326684305"
+    },
+    {
+      "path": "benchmarks/dist/svelte/todo/assets/index-oOzPs_8y.js",
+      "bytes": 35728,
+      "sha256": "5694dccbf9d85011b3a3429fdd8bfa668a5ddd6138280604a86a1d427a865127"
+    },
+    {
+      "path": "benchmarks/dist/svelte/todo/index.html",
+      "bytes": 303,
+      "sha256": "ade94bc4b691ed155a1ec0533da4d79bb84f8e69daa3bade42a12d2aa736db8d"
+    },
+    {
+      "path": "benchmarks/dist/vue/assets/index-BXoGpxqa.js",
+      "bytes": 68384,
+      "sha256": "b6f381783ae3d6210b66f982c1a1e9446718955c3c3e7f4fe8717e9e03e715f6"
+    },
+    {
+      "path": "benchmarks/dist/vue/hello/assets/index-DcGJai30.js",
+      "bytes": 60434,
+      "sha256": "ab21e02284006dd980e31bc4b8bd5217c98fd08114a15687dc1e2b59fd648a9b"
+    },
+    {
+      "path": "benchmarks/dist/vue/hello/index.html",
+      "bytes": 299,
+      "sha256": "2b34b0659d9c1b539ca98fd031ff26d7f35e259da2952d78713539ecaca8bfae"
+    },
+    {
+      "path": "benchmarks/dist/vue/index.html",
+      "bytes": 293,
+      "sha256": "ee2d04ce138f838c784e5607c02d3c6dea61d41f1c8edba3539eaaf7293e8812"
+    },
+    {
+      "path": "benchmarks/dist/vue/todo/assets/index-BvbBfT1n.js",
+      "bytes": 65668,
+      "sha256": "b9717948cabc83065965011c8f1225104979242b24a95e6bc29fd5b5ce267e43"
+    },
+    {
+      "path": "benchmarks/dist/vue/todo/index.html",
+      "bytes": 297,
+      "sha256": "dce74a317c4df34023524f5d97c9e4e9539fe2f9503cb65c63280af9385eb6c1"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-hello/dist/.fusor-output.json",
+      "bytes": 124,
+      "sha256": "f64eb7959814510e228cc7570b8b992e2efac8a8639e2779e7f4277b45c946f8"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-hello/dist/__fusor/g-bf2290b3f585a6ae/boot.js",
+      "bytes": 403,
+      "sha256": "c23a44d8d4033aab3bb79a9f9cbb09390883915d419dbaa1454f5cac9e38e806"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-hello/dist/__fusor/g-bf2290b3f585a6ae/pkg/app.js",
+      "bytes": 5275,
+      "sha256": "e8c3602bf397d07b29e79e5eb12fdab61121efa1aa43e9eb7feef4d22ddebd74"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-hello/dist/__fusor/g-bf2290b3f585a6ae/pkg/app_bg.wasm",
+      "bytes": 18878,
+      "sha256": "7d696fe9f26ce768276577e64e103f3012f8b2ab47b0ece20081b018d720552d"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-hello/dist/index.html",
+      "bytes": 657,
+      "sha256": "021d9f2a42aa14ef5149bfaa6e09c39e92bf3ef69f44d985ba18c193cf48a339"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-todo/dist/.fusor-output.json",
+      "bytes": 123,
+      "sha256": "657c6b9afe2c0fecfe060f794719e0205bc01768a71c05325929e7af4abf4bcb"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-todo/dist/__fusor/g-270d862241b8a987/boot.js",
+      "bytes": 403,
+      "sha256": "c23a44d8d4033aab3bb79a9f9cbb09390883915d419dbaa1454f5cac9e38e806"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-todo/dist/__fusor/g-270d862241b8a987/pkg/app.js",
+      "bytes": 17401,
+      "sha256": "115b98b209984468a15bb7d6dcb3f1c92181f3a9466de90c6d94fbeb22b3a378"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-todo/dist/__fusor/g-270d862241b8a987/pkg/app_bg.wasm",
+      "bytes": 94446,
+      "sha256": "190c3e5a006c09326d8f870b1f7bb49bf37ba1eff7afcf9a94f50c4da8bbcef3"
+    },
+    {
+      "path": "benchmarks/workloads/fusor-todo/dist/index.html",
+      "bytes": 1403,
+      "sha256": "efc644e83747134ec42d66c988db2a76eccf309838d8014aabaafbda604db581"
+    },
+    {
+      "path": "benchmarks/workloads/fusor/dist/.fusor-output.json",
+      "bytes": 118,
+      "sha256": "30aebd6f68ee594d255dda86e693704b81bf2dbe10604e4537fe3395151c8043"
+    },
+    {
+      "path": "benchmarks/workloads/fusor/dist/__fusor/g-4fa747d173e20a89/boot.js",
+      "bytes": 205,
+      "sha256": "d5ccf6ff0f4c3ad792ea981e6c38c98008c54b8f02696e4f2642eb23f969b344"
+    },
+    {
+      "path": "benchmarks/workloads/fusor/dist/__fusor/g-4fa747d173e20a89/pkg/app.js",
+      "bytes": 24265,
+      "sha256": "15bccdcb6373327acaffbfa545df516c8a25110a43ad61b9a0c70bc39dcfd9f1"
+    },
+    {
+      "path": "benchmarks/workloads/fusor/dist/__fusor/g-4fa747d173e20a89/pkg/app_bg.wasm",
+      "bytes": 110859,
+      "sha256": "1e1b1ce953ea63d35fff0a359a7cdaaa32f592eeba82b10616b5502e11276772"
+    },
+    {
+      "path": "benchmarks/workloads/fusor/dist/harness.js",
+      "bytes": 948,
+      "sha256": "ad5eaba0dca741334e5302f9dbcdadfed70aaac0552d59900682990a25ab3e83"
+    },
+    {
+      "path": "benchmarks/workloads/fusor/dist/index.html",
+      "bytes": 1149,
+      "sha256": "a3f044f31e4f95b464a06168bca35ac92a75d2ba8caf8279c5111e1d54b8c2b1"
+    },
+    {
+      "path": "benchmarks/workloads/leptos/target/release/ssr",
+      "bytes": 588576,
+      "sha256": "24ae892111f891d269f5b66c56857e299b86510b591383e9f75fa95fe181f693"
+    },
+    {
+      "path": "target/release/ssr",
+      "bytes": 461568,
+      "sha256": "7cecfbf87a4b61674ebcfeff00096efe375e563ae1970dccf22d2a27370784d2"
+    }
+  ]
+}

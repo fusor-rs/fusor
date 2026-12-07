@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "20261207-wasm-js-dom-optimizations",
+  "title": "Wasm size, JS pipeline, and DOM runtime optimizations",
+  "createdAt": "2026-12-07T14:03:32.391Z",
+  "status": "complete",
+  "selection": {
+    "name": "full",
+    "reason": "Single full run selected before measurement; publication is a separate explicit command.",
+    "selectedAt": "2026-12-07T14:03:32.392Z"
+  },
+  "notes": [
+    {
+      "kind": "decision",
+      "title": "Publish benchmark run after Wasm size, JS pipeline, and DOM runtime optimizations",
+      "body": "This run refreshes the published benchmark results at commit **3269cf4** (clean working tree, fusor 0.1.11), following **af57da5** measured by `20260927-runtime-optimizations-3`. It captures the Wasm binary size, JS output pipeline, and DOM runtime optimizations introduced in **326e660** along with content-hashed release generations.\n\nBuild settings: production release profile, Binaryen 132 (`wasm-opt version 132`, `-O3 --enable-bulk-memory --enable-reference-types --enable-multivalue --enable-sign-ext --enable-nontrapping-float-to-int`), `wasm-bindgen 0.2.117`, stripped Wasm names, installed Chrome `158.0.8127.108`, and seed `20261004`. All seven frameworks completed the full protocol: 133 timing results, all memory and bundle checks, and zero errors, with matching source and artifact receipts before and after measurement.\n\n## Recorded results\n\nRecorded 2026-12-07T14:03:35.065Z on Apple M4 Pro, darwin 27.0.0, browser 158.0.8127.108, 15 samples after 3 warmups.\n\nMedian milliseconds:\n\n| Metric | fusor | react | svelte | solid | vue | preact | leptos |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n| ssr-1000 | 0.33 | 1.21 | 0.47 | 0.34 | 1.52 | 1.86 | 0.58 |\n| ssr-10000 | 2.87 | 16.71 | 6.45 | 4.07 | 14.43 | 21.51 | 5.18 |\n| initial-1000 | 2.60 | 2.30 | 5.50 | 1.60 | 4.20 | 3.80 | 4.30 |\n| initial-10000 | 25.60 | 22.00 | 177.00 | 14.50 | 44.20 | 38.30 | 41.10 |\n| single | <0.10 | 1.00 | 1.20 | <0.10 | <0.10 | <0.10 | <0.10 |\n| bulk-1000 | 0.40 | 2.30 | 2.00 | 0.50 | 2.30 | 2.20 | 0.60 |\n| bulk-10000 | 3.10 | 12.10 | 10.70 | 5.30 | 23.10 | 23.40 | 5.90 |\n| insert | 0.40 | 5.00 | 17.40 | 0.40 | 9.70 | 3.40 | 0.60 |\n| delete | 0.40 | 4.90 | 15.70 | 0.30 | 10.70 | 3.40 | 0.60 |\n| swap | 0.40 | 154.60 | 12.80 | 1.00 | 7.30 | 3.70 | 0.40 |\n| computed | <0.10 | 0.90 | 0.60 | <0.10 | <0.10 | <0.10 | <0.10 |\n| fanout-1000 | 0.30 | 1.20 | 0.30 | 0.30 | 2.50 | 1.80 | 3.20 |\n| fanout-10000 | 3.40 | 13.10 | 4.70 | 3.50 | 31.60 | 20.80 | 298.50 |\n| fanin | 0.40 | 0.10 | 7.40 | 0.70 | 5.60 | 0.10 | 1.30 |\n| unmount | 8.60 | 4.80 | 3.60 | 1.50 | 5.80 | 2.60 | 8.80 |\n| events | 18.10 | 62.20 | 37.40 | 28.30 | 38.50 | 40.30 | 21.00 |\n| hydration-1000 | 9.20 | 8.70 | 13.80 | 4.90 | 12.40 | 9.30 | 7.90 |\n| hydration-10000 | 42.60 | 145.00 | 175.30 | 24.10 | 55.50 | 115.20 | 38.40 |\n| startup | 20.60 | 29.00 | 24.80 | 13.20 | 23.40 | 16.70 | 24.50 |\n\nGzip KiB per fixture:\n\n| Fixture | fusor | react | svelte | solid | vue | preact | leptos |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n| benchmark workload | 49.8 | 67.4 | 14.5 | 6.1 | 26.3 | 8.5 | 68.9 |\n| hello | 10.6 | 66.3 | 9.2 | 4.0 | 23.2 | 4.9 | 26.0 |\n| todo | 42.1 | 67.1 | 13.9 | 6.8 | 25.2 | 6.3 | 64.4 |\n\n## Comparison with the previous published record\n\n`compare` reports three environment differences against `20260927-runtime-optimizations-3`: `browser` (`153.0.8010.53` vs `158.0.8127.108`), `os` (`darwin 24.5.0` vs `darwin 27.0.0`), and `rust` (`rustc 1.95.0` vs `rustc 1.100.0`). Because the browser, operating system, and Rust toolchain all changed between sessions, timing deltas below are descriptive cross-session observations and cannot be attributed solely to code changes; every framework recorded higher median wall-clock times across most metrics in the newer environment.\n\nFusor bundle totals (raw and gzip across all files in each fixture):\n\n| Fixture | Previous raw / gzip | New raw / gzip | Gzip change |\n| --- | ---: | ---: | ---: |\n| hello | 164,715 B / 58,277 B (56.9 KiB) | 25,213 B / 10,859 B (10.6 KiB) | -81.4% |\n| todo | 328,229 B / 114,057 B (111.4 KiB) | 113,653 B / 43,153 B (42.1 KiB) | -62.2% |\n| benchmark workload | 328,742 B / 115,948 B (113.2 KiB) | 137,426 B / 50,963 B (49.8 KiB) | -56.0% |\n\nFusor timing medians above the 0.10 ms browser clock floor (`single` and `computed` remain `<0.10` ms and unmeasurable; `bulk-1000` was unchanged at `0.40` ms):\n\n| Metric | Previous median, ms | New median, ms | Change |\n| --- | ---: | ---: | ---: |\n| ssr-1000 | 0.21 | 0.33 | +61.3% |\n| ssr-10000 | 2.31 | 2.87 | +24.4% |\n| initial-1000 | 1.90 | 2.60 | +36.8% |\n| initial-10000 | 18.90 | 25.60 | +35.4% |\n| bulk-10000 | 2.80 | 3.10 | +10.7% |\n| insert | 0.20 | 0.40 | +100.0% |\n| delete | 0.20 | 0.40 | +100.0% |\n| swap | 0.20 | 0.40 | +100.0% |\n| fanout-1000 | 0.20 | 0.30 | +50.0% |\n| fanout-10000 | 2.40 | 3.40 | +41.7% |\n| fanin | 0.30 | 0.40 | +33.3% |\n| unmount | 4.40 | 8.60 | +95.5% |\n| events | 14.70 | 18.10 | +23.1% |\n| hydration-1000 | 7.90 | 9.20 | +16.5% |\n| hydration-10000 | 33.00 | 42.60 | +29.1% |\n| startup | 18.30 | 20.60 | +12.6% |\n\n## Limitations\n\nMeasurements were recorded on one local Apple M4 Pro machine with 15 samples after 3 warmups (making p95 equal to the maximum sample), no CPU or network throttling, and no thermal controls. Browser timings use Chromium only (installed Chrome `158.0.8127.108`), and startup uses fresh browser contexts within a reused browser process. Sub-0.10 ms browser metrics (`single`, `computed`) are below the browser timer floor. No overall framework ranking or statistical-significance claim follows from this run.\n",
+      "format": "markdown",
+      "recordedAt": "2026-12-07T14:12:16.766Z"
+    }
+  ],
+  "events": [],
+  "evidence": [
+    {
+      "name": "full",
+      "kind": "measurement",
+      "protocol": "full",
+      "path": "data/full.json",
+      "bytes": 151705,
+      "sha256": "a817966d02a6d3c094ff6378e290032668b00beed113bbaf1444b9d0679b84a0",
+      "sourceSha256": "d8f9022886de3007fd000fe18877aec4c27665a84f5995854e863b9dd2e4dab6",
+      "recordedAt": "2026-12-07T14:09:48.866Z"
+    },
+    {
+      "name": "receipt",
+      "kind": "receipt",
+      "path": "data/receipt.json",
+      "bytes": 14093,
+      "sha256": "90e5314a87972277e471ef039d6b03fb55808b3113f259504c44b9cafbcdcc61"
+    }
+  ],
+  "completedAt": "2026-12-07T14:12:16.839Z"
+}
