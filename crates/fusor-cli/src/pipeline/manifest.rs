@@ -89,11 +89,9 @@ impl OutputManifest {
 
     fn validate(&self) -> Result {
         if self.version != 1
-            || !self.generation.starts_with("g-")
-            || !self
-                .generation
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'g')
+            || !self.generation.strip_prefix("g-").is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            })
         {
             return Err(
                 Error::project("the output manifest is unsupported or corrupt")
@@ -167,6 +165,7 @@ mod tests {
     fn version_one_production_dev_javascript_and_islands_round_trip() {
         for fields in [
             json!({}),
+            json!({"generation": "g-a9e34f417e543b38"}),
             json!({"revision": 2, "reload_after": 1, "rust_signature": {"app": [["token", 1]]}}),
             json!({"javascript": {"inputs": ["/src/module.ts"], "styles": ["module.css"]}}),
             json!({"delivery": "islands", "revision": 0, "reload_after": 0}),
