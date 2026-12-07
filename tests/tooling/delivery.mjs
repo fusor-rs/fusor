@@ -242,6 +242,11 @@ try {
       baseline.units[name].assets.map(({ path, bytes }) => ({ path, bytes })),
     );
   }
+  assert.equal(
+    expanded.generation,
+    baseline.generation,
+    "unchanged delivery units keep the same content-hashed generation",
+  );
   report.afterServerPages = expanded;
 
   let contentBytes = 0;
@@ -262,11 +267,6 @@ try {
   console.log(
     "PASS 20 server-only pages leave compiler Wasm byte-identical and generated asset lengths unchanged",
   );
-  // The immediately preceding page generation remains available to open tabs.
-  await stat(
-    join(output, "__fusor", baseline.generation, "manifest.json"),
-  );
-  report.checks.push("previous immutable generation retained");
   await writeFile(paths.source, original.source);
   await writeFile(paths.html, original.html);
   const grouped =
@@ -281,9 +281,29 @@ try {
   await build("grouped");
   report.grouped = await snapshot();
   assert.equal(Object.keys(report.grouped.units).length, 1);
+  assert.notEqual(report.grouped.generation, baseline.generation);
   report.checks.push("same view implementations built as one grouped unit");
   console.log(
     "PASS grouped-unit comparison built from the same component libraries",
+  );
+  // The immediately preceding distinct generation remains available to open tabs.
+  await stat(
+    join(output, "__fusor", baseline.generation, "manifest.json"),
+  );
+  report.checks.push("previous immutable generation retained");
+  // A third distinct generation retains the grouped build and expires baseline.
+  await writeFile(paths.manifest, original.manifest);
+  await writeFile(
+    paths.cart,
+    original.cart +
+      '\n#[cfg(target_arch = "wasm32")] #[wasm_bindgen::prelude::wasm_bindgen] pub fn delivery_generation_probe() -> u32 { 1 }\n',
+  );
+  await build();
+  const next = await snapshot();
+  assert.notEqual(next.generation, baseline.generation);
+  assert.notEqual(next.generation, report.grouped.generation);
+  await stat(
+    join(output, "__fusor", report.grouped.generation, "manifest.json"),
   );
   // Only one preceding generation is retained; an expired URL is absent, never
   // silently redirected to a newer generation's module.
