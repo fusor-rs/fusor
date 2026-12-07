@@ -46,12 +46,12 @@ the published crates:
 
 ```toml title=Cargo.toml · dependencies
 [dependencies]
-fusor-core = "=0.1.10"
-fusor-components = "=0.1.10"
-fusor-server = "=0.1.10"
+fusor-core = "=0.1.11"
+fusor-components = "=0.1.11"
+fusor-server = "=0.1.11"
 
 [build-dependencies]
-fusor-build = "=0.1.10"
+fusor-build = "=0.1.11"
 ```
 
 Static delivery has no units, the separately built browser parts of
