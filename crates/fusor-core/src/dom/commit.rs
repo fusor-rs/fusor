@@ -1,8 +1,11 @@
 //! Fallible browser setup runs after the complete prepared subtree is valid,
 //! before activating resources. Child commits join their prepared ancestor.
 use super::{JsValue, Scope};
-use crate::{ContextKey, OwnerHandle};
-use std::cell::RefCell;
+use crate::OwnerHandle;
+use std::{
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -16,57 +19,67 @@ struct Action {
     setup: Box<dyn FnOnce() -> Result<(), JsValue>>,
 }
 
-#[derive(Default)]
-pub(super) struct CommitQueue(RefCell<Vec<Action>>);
+struct CommitHooks {
+    is_idle: fn() -> bool,
+    run: fn(&OwnerHandle, Stage) -> Result<(), JsValue>,
+}
 
-impl CommitQueue {
-    /// No scope sharing this queue has setup left to finish.
-    pub(super) fn is_idle(&self) -> bool {
-        self.0.borrow().is_empty()
+const HOOKS: CommitHooks = CommitHooks {
+    is_idle: queue_is_empty,
+    run: run_queue,
+};
+
+static COMMIT_QUEUE_USED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static ACTIVE_HOOKS: Cell<Option<&'static CommitHooks>> = const { Cell::new(None) };
+    static QUEUE: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+}
+
+fn queue_is_empty() -> bool {
+    QUEUE.with_borrow(Vec::is_empty)
+}
+
+/// No prepared scope has setup left to finish.
+#[inline]
+pub(super) fn is_idle() -> bool {
+    !COMMIT_QUEUE_USED.load(Ordering::Relaxed)
+        || ACTIVE_HOOKS.get().is_none_or(|hooks| (hooks.is_idle)())
+}
+
+#[inline]
+fn run(owner: &OwnerHandle, stage: Stage) -> Result<(), JsValue> {
+    if !COMMIT_QUEUE_USED.load(Ordering::Relaxed) {
+        return Ok(());
     }
-
-    fn run(&self, owner: &OwnerHandle, stage: Stage) -> Result<(), JsValue> {
-        let pending = self.0.take();
-        let (ready, waiting): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .filter(|action| !action.owner.is_disposed())
-            .partition(|action| {
-                action.stage == stage
-                    && action.owner.is_within(owner)
-                    && action.owner.is_mount_ready()
-            });
-        self.0.borrow_mut().extend(waiting);
-        for action in ready {
-            if !action.owner.is_disposed() {
-                (action.setup)()?;
-            }
-        }
-        Ok(())
+    match ACTIVE_HOOKS.get() {
+        Some(hooks) => (hooks.run)(owner, stage),
+        None => Ok(()),
     }
 }
 
-struct MountContext;
-impl ContextKey for MountContext {
-    type Value = CommitQueue;
+fn run_queue(owner: &OwnerHandle, stage: Stage) -> Result<(), JsValue> {
+    let pending = QUEUE.with_borrow_mut(std::mem::take);
+    let (ready, waiting): (Vec<_>, Vec<_>) = pending
+        .into_iter()
+        .filter(|action| !action.owner.is_disposed())
+        .partition(|action| {
+            action.stage == stage && action.owner.is_within(owner) && action.owner.is_mount_ready()
+        });
+    if !waiting.is_empty() {
+        QUEUE.with_borrow_mut(|queue| queue.extend(waiting));
+    }
+    for action in ready {
+        if !action.owner.is_disposed() {
+            (action.setup)()?;
+        }
+    }
+    Ok(())
 }
 
 impl Scope {
     pub(super) fn prepare_queue(&mut self, parent: Option<&OwnerHandle>) {
         self.mount_parent = parent.cloned();
-        if self.owner.is_disposed() {
-            self.mount_queue = None;
-            return;
-        }
-        let queue = parent
-            .and_then(|parent| parent.context::<MountContext>())
-            .unwrap_or_else(|| {
-                let owner = self.owner();
-                owner
-                    .provide::<MountContext>(CommitQueue::default())
-                    .expect("fresh component owner");
-                owner.context::<MountContext>().expect("just provided")
-            });
-        self.mount_queue = Some(queue);
     }
 
     /// Internal integration boundary for fallible browser setup. The callback
@@ -77,7 +90,7 @@ impl Scope {
         &mut self,
         setup: impl FnOnce() -> Result<(), JsValue> + 'static,
     ) -> Result<(), JsValue> {
-        self.enqueue_setup(Stage::Preparation, setup)
+        self.enqueue_setup(Stage::Preparation, Box::new(setup), &HOOKS)
     }
 
     /// Acquire an exclusive browser resource after the previous view retires,
@@ -89,13 +102,14 @@ impl Scope {
         &mut self,
         setup: impl FnOnce() -> Result<(), JsValue> + 'static,
     ) -> Result<(), JsValue> {
-        self.enqueue_setup(Stage::Activation, setup)
+        self.enqueue_setup(Stage::Activation, Box::new(setup), &HOOKS)
     }
 
     fn enqueue_setup(
         &mut self,
         stage: Stage,
-        setup: impl FnOnce() -> Result<(), JsValue> + 'static,
+        setup: Box<dyn FnOnce() -> Result<(), JsValue>>,
+        hooks: &'static CommitHooks,
     ) -> Result<(), JsValue> {
         if self.owner.is_disposed() {
             return Err(JsValue::from_str("cannot initialize a disposed component"));
@@ -103,11 +117,14 @@ impl Scope {
         if self.owner.is_active() {
             return setup();
         }
-        let queue = self.mount_queue.as_ref().expect("prepared component queue");
-        queue.0.borrow_mut().push(Action {
-            owner: self.owner(),
-            stage,
-            setup: Box::new(setup),
+        COMMIT_QUEUE_USED.store(true, Ordering::Relaxed);
+        ACTIVE_HOOKS.set(Some(hooks));
+        QUEUE.with_borrow_mut(|queue| {
+            queue.push(Action {
+                owner: self.owner(),
+                stage,
+                setup,
+            });
         });
         Ok(())
     }
@@ -138,9 +155,7 @@ impl Scope {
             return Err(JsValue::from_str("cannot prepare a disposed subtree"));
         }
         self.owner.mark_mount_ready();
-        if let Some(queue) = &self.mount_queue {
-            queue.run(&self.owner(), Stage::Preparation)?;
-        }
+        run(&self.owner(), Stage::Preparation)?;
         if self.owner.is_disposed() {
             return Err(JsValue::from_str(
                 "component disposed during initialization",
@@ -155,12 +170,7 @@ impl Scope {
         // Reconciliation revisits retained scopes. An active scope has already
         // prepared and committed, but new descendants can share its setup queue.
         // Only skip preparation when there is no pending setup anywhere in it.
-        if self.owner.is_active()
-            && self
-                .mount_queue
-                .as_ref()
-                .is_none_or(|queue| queue.0.borrow().is_empty())
-        {
+        if self.owner.is_active() && is_idle() {
             return Ok(());
         }
         self.finish_prepare()?;
@@ -169,9 +179,7 @@ impl Scope {
             .as_ref()
             .is_none_or(|parent| parent.is_active())
         {
-            if let Some(queue) = &self.mount_queue {
-                queue.run(&self.owner(), Stage::Activation)?;
-            }
+            run(&self.owner(), Stage::Activation)?;
         }
         self.owner.commit();
         if self.owner.is_disposed() {

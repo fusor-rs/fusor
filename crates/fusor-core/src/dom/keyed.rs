@@ -1,8 +1,7 @@
-use super::{ElementTarget, JsValue, Scope, document, hydration, reconcile, strings};
+use super::{ElementTarget, JsValue, Scope, hydration, reconcile, strings};
 use crate::{Signal, signal, untrack};
-use std::collections::BTreeMap;
 use wasm_bindgen::JsCast;
-use web_sys::{Document, Element, HtmlElement, HtmlInputElement};
+use web_sys::Element;
 
 type EncodeKey<K> = dyn Fn(&K) -> Result<String, JsValue>;
 
@@ -11,21 +10,6 @@ type EncodeKey<K> = dyn Fn(&K) -> Result<String, JsValue>;
 pub struct HydratedKeys<F, E> {
     pub key: F,
     pub encode: E,
-}
-
-/// How a reconcile finds the previous rows whose keys are gone.
-enum Removal<'a, K> {
-    /// Merge every key against the ordered map.
-    Sorted(reconcile::SortedKeys<'a, K>),
-    /// The previous indices of the few removed keys.
-    Direct(Vec<usize>),
-}
-
-struct Row<T> {
-    // Held until the row drops, like the row's scope, even when the scope does
-    // not retain its item.
-    _state: Signal<T>,
-    scope: Scope,
 }
 
 impl Scope {
@@ -43,12 +27,12 @@ impl Scope {
         T: Clone + PartialEq + 'static,
         K: Ord + Clone + 'static,
     {
-        self.keyed_inner(
+        self.keyed_inner::<T, K, false>(
             target,
             items,
             key,
             RowFactory {
-                render,
+                render: Box::new(render),
                 encode: None,
             },
         )
@@ -70,40 +54,40 @@ impl Scope {
         T: Clone + PartialEq + 'static,
         K: Ord + Clone + 'static,
     {
-        self.keyed_inner(
+        self.keyed_inner::<T, K, true>(
             target,
             items,
             keys.key,
             RowFactory {
-                render,
+                render: Box::new(render),
                 encode: Some(Box::new(keys.encode)),
             },
         )
     }
 
-    fn keyed_inner<T, K, R>(
+    fn keyed_inner<T, K, const HYDRATED: bool>(
         &mut self,
         target: impl ElementTarget,
         items: impl Fn() -> Vec<T> + 'static,
         key: impl Fn(&T) -> K + 'static,
-        factory: RowFactory<K, R>,
+        factory: RowFactory<T, K>,
     ) -> Result<(), JsValue>
     where
         T: Clone + PartialEq + 'static,
         K: Ord + Clone + 'static,
-        R: Fn(Signal<T>) -> Result<Scope, JsValue> + 'static,
     {
-        let hydrating = self.is_hydrating();
-        let mut list = KeyedRows {
-            container: target.resolve(self)?,
-            rows: BTreeMap::new(),
-            order: Vec::new(),
+        let hydrating = HYDRATED && self.is_hydrating();
+        let mut list = KeyedRows::<T, K, HYDRATED> {
+            dom: KeyedDom {
+                container: target.resolve(self)?,
+                scopes: Vec::new(),
+                initialized: false,
+                settled: false,
+                hydrating,
+            },
             states: Vec::new(),
-            initialized: false,
-            settled: false,
-            hydrating,
+            order: Vec::new(),
             factory,
-            queue: self.mount_queue.clone(),
         };
         self.bind(move || {
             let items = items();
@@ -115,297 +99,274 @@ impl Scope {
     }
 }
 
-struct RowFactory<K, R> {
-    render: R,
+type RenderRow<T> = dyn Fn(Signal<T>) -> Result<Scope, JsValue>;
+
+struct RowFactory<T, K> {
+    render: Box<RenderRow<T>>,
     encode: Option<Box<EncodeKey<K>>>,
 }
 
-struct KeyedRows<T, K, R> {
+/// Non-generic DOM state shared by every keyed list regardless of item/key types.
+struct KeyedDom {
     container: Element,
-    // The map orders cleanup by key; order and states mirror DOM order.
-    rows: BTreeMap<K, Row<T>>,
-    order: Vec<K>,
-    states: Vec<Signal<T>>,
+    scopes: Vec<Scope>,
     initialized: bool,
     settled: bool,
     hydrating: bool,
-    factory: RowFactory<K, R>,
-    queue: Option<std::rc::Rc<super::commit::CommitQueue>>,
 }
 
-struct PreparedRows<T, K> {
-    rows: BTreeMap<K, Row<T>>,
-    positions: Vec<usize>,
+struct PendingDom {
+    focused: JsValue,
+    fresh_indices: Option<Vec<usize>>,
+}
+
+struct ApplyBatch<'a> {
+    retained: &'a [usize],
+    removed_sorted: &'a [usize],
+    fresh_scopes: Vec<Scope>,
+}
+
+impl KeyedDom {
+    #[inline(never)]
+    fn begin_apply(
+        &mut self,
+        focused: JsValue,
+        batch: ApplyBatch<'_>,
+        on_detached: &mut dyn FnMut(usize),
+    ) -> Result<PendingDom, JsValue> {
+        for scope in &batch.fresh_scopes {
+            scope.finish_prepare()?;
+        }
+        initialize_container(&self.container, &mut self.initialized, self.hydrating);
+        let mut prev_scopes: Vec<_> = std::mem::take(&mut self.scopes)
+            .into_iter()
+            .map(Some)
+            .collect();
+        for &index in batch.removed_sorted {
+            if let Some(scope) = prev_scopes[index].take() {
+                scope.remove_nodes();
+                on_detached(index);
+                drop(scope);
+            }
+        }
+        let was_settled = self.settled;
+        self.settled = false;
+        let mut fresh_scopes = batch.fresh_scopes.into_iter();
+        let mut next_scopes = Vec::with_capacity(batch.retained.len());
+        let mut fresh_indices = Vec::new();
+        for (index, &position) in batch.retained.iter().enumerate() {
+            let scope = match position {
+                reconcile::NEW => {
+                    if was_settled {
+                        fresh_indices.push(index);
+                    }
+                    fresh_scopes.next().expect("staged scope")
+                }
+                position => prev_scopes[position].take().expect("retained scope"),
+            };
+            next_scopes.push(scope);
+        }
+        self.scopes = next_scopes;
+        Ok(PendingDom {
+            focused,
+            fresh_indices: was_settled.then_some(fresh_indices),
+        })
+    }
+
+    #[inline(never)]
+    fn finish_apply(&mut self, pending: PendingDom, positions: &[usize]) -> Result<(), JsValue> {
+        let stationary = reconcile::stationary(positions);
+        position_scopes(&self.container, &self.scopes, &stationary)?;
+        commit_scopes(&self.scopes, pending.fresh_indices);
+        self.settled = true;
+        strings::restore_focus(&self.container, &pending.focused)
+    }
+
+    #[inline(never)]
+    fn sorted_indices(&self, less: &mut dyn FnMut(usize, usize) -> bool) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.scopes.len()).collect();
+        reconcile::sort_indices(&mut indices, less);
+        indices
+    }
+
+    #[inline(never)]
+    fn drop_in_order(&mut self, indices: &[usize], on_drop: &mut dyn FnMut(usize)) {
+        let mut scopes: Vec<_> = std::mem::take(&mut self.scopes)
+            .into_iter()
+            .map(Some)
+            .collect();
+        for &index in indices {
+            on_drop(index);
+            drop(scopes[index].take());
+        }
+    }
+}
+
+struct KeyedRows<T, K: Ord, const HYDRATED: bool> {
+    dom: KeyedDom,
     states: Vec<Signal<T>>,
+    order: Vec<K>,
+    factory: RowFactory<T, K>,
 }
 
-impl<T, K, R> KeyedRows<T, K, R>
+impl<T, K: Ord, const HYDRATED: bool> Drop for KeyedRows<T, K, HYDRATED> {
+    fn drop(&mut self) {
+        if self.dom.scopes.len() <= 1 {
+            return;
+        }
+        let indices = self
+            .dom
+            .sorted_indices(&mut |a, b| self.order[a] < self.order[b]);
+        if std::mem::needs_drop::<K>() {
+            let mut keys: Vec<_> = std::mem::take(&mut self.order)
+                .into_iter()
+                .map(Some)
+                .collect();
+            self.dom
+                .drop_in_order(&indices, &mut |index| drop(keys[index].take()));
+        } else {
+            self.dom.drop_in_order(&indices, &mut |_| {});
+        }
+    }
+}
+
+struct PreparedRows<T> {
+    scopes: Vec<Scope>,
+    states: Vec<Signal<T>>,
+    adopted_positions: Option<Vec<usize>>,
+}
+
+impl<T, K, const HYDRATED: bool> KeyedRows<T, K, HYDRATED>
 where
     T: Clone + PartialEq + 'static,
     K: Ord + Clone + 'static,
-    R: Fn(Signal<T>) -> Result<Scope, JsValue>,
 {
     fn update(&mut self, items: Vec<T>, keys: Vec<K>) -> Result<(), JsValue> {
-        let (retained, removal) = self.plan(&keys)?;
-        let native_rows = self.native_rows(&keys)?;
-        let document = document()?;
-        let focused = focused(&document, &self.container);
-        let mut staged = self.prepare_rows(&items, &keys, &retained, &native_rows)?;
-        self.initialize();
-        let next = self.reorder_states(&retained, staged.states);
-        self.remove_rows(removal);
-        // Settled rows need committing again only when descendants queued setup.
-        let fresh_keys = self.settled.then(|| staged.rows.keys().cloned().collect());
-        self.settled = false;
-        self.merge_rows(&mut staged.rows);
-        let stationary = reconcile::stationary(&staged.positions);
-        for (state, item) in next.iter().zip(items) {
-            state.set(item);
+        let reconcile::EditPlan {
+            positions: retained,
+            mut removed,
+        } = reconcile::plan(&self.order, &keys)
+            .map_err(|()| JsValue::from_str("fusor: duplicate key in list"))?;
+        let focused = strings::capture_focus(&self.dom.container);
+        let staged = if HYDRATED {
+            let native_rows = self.native_rows(&keys)?;
+            self.prepare_rows(&items, &retained, &native_rows)?
+        } else {
+            self.prepare_rows(&items, &retained, &[])?
+        };
+        // Detach and drop removed rows in ascending key order, dropping each key
+        // after native detachment and before its row cleanup.
+        if removed.len() > 1 {
+            reconcile::sort_indices(&mut removed, &mut |a, b| self.order[a] < self.order[b]);
         }
-        (self.order, self.states) = (keys, next);
-        self.position_rows(&stationary)?;
-        self.commit_rows(fresh_keys);
-        self.settled = true;
-        restore_focus(&document, &self.container, focused)
-    }
-
-    fn plan<'a>(&self, keys: &'a [K]) -> Result<(Vec<usize>, Removal<'a, K>), JsValue> {
-        let duplicate = || JsValue::from_str("fusor: duplicate key in list");
-        // Small edits resolve their changed keys directly; other edits use a sorted merge.
-        match reconcile::small_edit(&self.order, keys, |key| self.rows.contains_key(key)) {
-            Some(plan) => {
-                let reconcile::EditPlan { positions, removed } = plan.map_err(|()| duplicate())?;
-                Ok((positions, Removal::Direct(removed)))
-            }
-            None => {
-                let unique = reconcile::SortedKeys::new(keys).ok_or_else(duplicate)?;
-                let positions = reconcile::previous_positions(&self.order, &unique);
-                Ok((positions, Removal::Sorted(unique)))
-            }
+        let batch = ApplyBatch {
+            retained: &retained,
+            removed_sorted: &removed,
+            fresh_scopes: staged.scopes,
+        };
+        let pending = if !removed.is_empty() && std::mem::needs_drop::<K>() {
+            let mut prev_order: Vec<_> = std::mem::replace(&mut self.order, keys)
+                .into_iter()
+                .map(Some)
+                .collect();
+            self.dom
+                .begin_apply(focused, batch, &mut |index| drop(prev_order[index].take()))?
+        } else {
+            self.order = keys;
+            self.dom.begin_apply(focused, batch, &mut |_| {})?
+        };
+        let mut fresh_states = staged.states.into_iter();
+        let mut next_states = Vec::with_capacity(self.order.len());
+        for (&position, item) in retained.iter().zip(items) {
+            let state = match position {
+                reconcile::NEW => fresh_states.next().expect("staged state"),
+                position => {
+                    let state = self.states[position].clone();
+                    state.set(item);
+                    state
+                }
+            };
+            next_states.push(state);
         }
+        self.states = next_states;
+        let positions = staged.adopted_positions.as_deref().unwrap_or(&retained);
+        self.dom.finish_apply(pending, positions)
     }
 
     fn native_rows(&self, keys: &[K]) -> Result<Vec<hydration::Target>, JsValue> {
-        if !self.hydrating || self.initialized {
+        if !HYDRATED || !self.dom.hydrating || self.dom.initialized {
             return Ok(Vec::new());
         }
         let encode =
             self.factory.encode.as_ref().ok_or_else(|| {
                 JsValue::from_str("hydrated lists require generated key metadata")
             })?;
-        if self
-            .container
-            .first_child()
-            .is_some_and(|node| node.node_type() != web_sys::Node::ELEMENT_NODE)
-        {
-            return server_fragment_rows(&self.container, keys, encode);
-        }
-        server_rows(&self.container, keys, encode)
-            .map(|roots| roots.into_iter().map(hydration::Target::Root).collect())
+        adopt_native_rows(&self.dom.container, keys.len(), &mut |index| {
+            encode(&keys[index])
+        })
     }
 
     fn prepare_rows(
         &self,
         items: &[T],
-        keys: &[K],
         retained: &[usize],
         native_rows: &[hydration::Target],
-    ) -> Result<PreparedRows<T, K>, JsValue> {
+    ) -> Result<PreparedRows<T>, JsValue> {
         // Stage and validate every scope before changing the visible list.
         let mut staged = PreparedRows {
-            rows: BTreeMap::new(),
-            positions: retained.to_vec(),
+            scopes: Vec::new(),
             states: Vec::new(),
+            adopted_positions: (HYDRATED && !native_rows.is_empty()).then(|| retained.to_vec()),
         };
-        for (index, (key, item)) in keys.iter().zip(items).enumerate() {
+        for (index, item) in items.iter().enumerate() {
             if retained[index] != reconcile::NEW {
                 continue;
             }
             let state = signal(item.clone());
-            let native = native_rows.get(index);
-            let scope =
-                hydration::with_target(native.cloned(), || (self.factory.render)(state.clone()))?;
-            // Adopted rows already occupy their final positions.
-            if native.is_some() {
-                staged.positions[index] = index;
-            }
-            staged.states.push(state.clone());
-            staged.rows.insert(
-                key.clone(),
-                Row {
-                    _state: state,
-                    scope,
-                },
-            );
-        }
-        for row in staged.rows.values() {
-            row.scope.finish_prepare()?;
+            let scope = if HYDRATED {
+                let native = native_rows.get(index);
+                let scope = hydration::with_target(native.cloned(), || {
+                    (self.factory.render)(state.clone())
+                })?;
+                // Adopted rows already occupy their final positions.
+                if native.is_some() {
+                    if let Some(positions) = &mut staged.adopted_positions {
+                        positions[index] = index;
+                    }
+                }
+                scope
+            } else {
+                (self.factory.render)(state.clone())?
+            };
+            staged.scopes.push(scope);
+            staged.states.push(state);
         }
         Ok(staged)
     }
-
-    fn initialize(&mut self) {
-        if self.initialized {
-            return;
-        }
-        if !self.hydrating {
-            #[cfg(feature = "islands")]
-            super::delivery::dispose_tree(&self.container);
-            self.container.set_text_content(None);
-        }
-        self.initialized = true;
-    }
-
-    fn reorder_states(&mut self, retained: &[usize], fresh: Vec<Signal<T>>) -> Vec<Signal<T>> {
-        // Release the old order before removed rows drop their remaining references.
-        let mut previous: Vec<_> = std::mem::take(&mut self.states)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let mut fresh = fresh.into_iter();
-        retained
-            .iter()
-            .map(|&position| match position {
-                reconcile::NEW => fresh.next().expect("staged row"),
-                position => previous[position].take().expect("retained row"),
-            })
-            .collect()
-    }
-
-    fn remove_rows(&mut self, mut removal: Removal<'_, K>) {
-        match &mut removal {
-            Removal::Sorted(unique) => self.rows.retain(|key, row| {
-                let keep = unique.contains_next(key);
-                if !keep {
-                    row.scope.remove_nodes();
-                }
-                keep
-            }),
-            Removal::Direct(removed) => {
-                // Match retain's ascending key order and detach before dropping the key.
-                reconcile::sort_few(removed, &self.order);
-                for &index in removed.iter() {
-                    if let Some(entry) = self.rows.remove_entry(&self.order[index]) {
-                        entry.1.scope.remove_nodes();
-                        drop(entry);
-                    }
-                }
-            }
-        }
-    }
-
-    fn merge_rows(&mut self, staged: &mut BTreeMap<K, Row<T>>) {
-        if self.rows.is_empty() {
-            self.rows = std::mem::take(staged);
-        } else if staged.len() <= self.rows.len() / (self.rows.len().ilog2() as usize + 1) {
-            // Sparse insertions preserve the existing tree; dense insertions merge linearly.
-            self.rows.extend(std::mem::take(staged));
-        } else {
-            self.rows.append(staged);
-        }
-    }
-
-    fn position_rows(&self, stationary: &[bool]) -> Result<(), JsValue> {
-        for (index, keep) in stationary.iter().enumerate().rev() {
-            if !keep {
-                let anchor = self
-                    .order
-                    .get(index + 1)
-                    .map(|key| self.rows[key].scope.first_node());
-                self.rows[&self.order[index]]
-                    .scope
-                    .insert_before(&self.container, anchor)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn commit_rows(&self, fresh_keys: Option<Vec<K>>) {
-        let idle = self.queue.as_ref().is_none_or(|queue| queue.is_idle());
-        match fresh_keys.filter(|_| idle) {
-            Some(keys) => {
-                for key in &keys {
-                    self.rows[key].scope.commit();
-                }
-            }
-            None => {
-                for row in self.rows.values() {
-                    row.scope.commit();
-                }
-            }
-        }
-    }
 }
 
-/// Adopt the server-rendered rows, which must match `keys` in order.
-fn server_fragment_rows<K>(
+#[inline(never)]
+fn adopt_native_rows(
     container: &Element,
-    keys: &[K],
-    encode: &EncodeKey<K>,
+    total: usize,
+    encode: &mut dyn FnMut(usize) -> Result<String, JsValue>,
 ) -> Result<Vec<hydration::Target>, JsValue> {
-    let mut cursor = container.first_child();
-    let mut rows = Vec::with_capacity(keys.len());
-    for key in keys {
-        let start = row_start(cursor).ok_or_else(|| JsValue::from_str("missing native row"))?;
-        let (root, target, next) = if let Some(element) = start.dyn_ref::<Element>() {
-            (
-                element.clone(),
-                hydration::Target::Root(element.clone()),
-                start.next_sibling(),
-            )
-        } else {
-            let range = super::MountPoint::from_start(start)?;
-            let root = range.first_element()?;
-            let next = range.end.next_sibling();
-            (root, hydration::Target::Range(range), next)
-        };
-        if strings::attribute(&root, strings::Name::Key).as_deref() != Some(encode(key)?.as_str()) {
-            return Err(JsValue::from_str("native row key mismatch"));
-        }
-        rows.push(target);
-        cursor = next;
-    }
-    if row_start(cursor).is_some() {
-        return Err(JsValue::from_str("unexpected native row"));
-    }
-    Ok(rows)
-}
-
-fn row_start(mut cursor: Option<web_sys::Node>) -> Option<web_sys::Node> {
-    while let Some(node) = cursor {
-        let value = node.node_value().unwrap_or_default();
-        if node.node_type() == web_sys::Node::ELEMENT_NODE
-            || crate::template::reserved_comment(&value)
-            || (node.node_type() == web_sys::Node::TEXT_NODE && !value.trim().is_empty())
-        {
-            return Some(node);
-        }
-        cursor = node.next_sibling();
-    }
-    None
-}
-
-fn server_rows<K>(
-    container: &Element,
-    keys: &[K],
-    encode: &EncodeKey<K>,
-) -> Result<Vec<Element>, JsValue> {
-    // Compare every row natively in one call. Keys encode in order: a failed
-    // encoding is reported after the rows before it and its own row are
-    // checked, as when comparing one row at a time.
+    // Compare every row natively in one call using UTF-16 length-prefixed keys.
+    // Keys encode in order: a failed encoding is reported after the rows before
+    // it and its own row are checked, as when comparing one row at a time.
     let mut encoded = String::new();
     let mut failure = None;
-    let mut count = 0;
-    for key in keys {
-        match encode(key) {
-            // A separator inside an encoding needs the one-at-a-time path.
-            Ok(value) if value.contains('\n') => {
-                return server_rows_one_by_one(container, keys, encode);
-            }
+    let mut count = 0u32;
+    for index in 0..total {
+        match encode(index) {
             Ok(value) => {
-                if count > 0 {
-                    encoded.push('\n');
-                }
+                let utf16_len = if value.is_ascii() {
+                    value.len()
+                } else {
+                    value.encode_utf16().count()
+                };
+                crate::template::push_usize(&mut encoded, utf16_len);
+                encoded.push(':');
                 encoded.push_str(&value);
                 count += 1;
             }
@@ -415,79 +376,72 @@ fn server_rows<K>(
             }
         }
     }
-    let rows = strings::server_rows(container, &encoded, count as u32, failure.is_none())?;
+    let rows = strings::server_rows(container, &encoded, count, failure.is_none())?;
     if let Some(error) = failure {
         return Err(error);
     }
-    Ok((0..count as u32)
-        .map(|index| rows.get(index).unchecked_into())
+    if rows.length() == count {
+        return Ok((0..count)
+            .map(|index| hydration::Target::Root(rows.get(index).unchecked_into()))
+            .collect());
+    }
+    Ok((0..count)
+        .map(|index| {
+            let start = rows.get(index * 2);
+            let end = rows.get(index * 2 + 1);
+            if end.is_undefined() {
+                hydration::Target::Root(start.unchecked_into())
+            } else {
+                hydration::Target::Range(super::MountPoint {
+                    start: start.unchecked_into(),
+                    end: end.unchecked_into(),
+                })
+            }
+        })
         .collect())
 }
 
-fn server_rows_one_by_one<K>(
-    container: &Element,
-    keys: &[K],
-    encode: &EncodeKey<K>,
-) -> Result<Vec<Element>, JsValue> {
-    let mut node = container.first_element_child();
-    let mut rows = Vec::with_capacity(keys.len());
-    for key in keys {
-        let row = node
-            .take()
-            .ok_or_else(|| JsValue::from_str("missing native row"))?;
-        if strings::attribute(&row, strings::Name::Key).as_deref() != Some(encode(key)?.as_str()) {
-            return Err(JsValue::from_str("native row key mismatch"));
-        }
-        node = row.next_element_sibling();
-        rows.push(row);
+#[inline(never)]
+fn initialize_container(container: &Element, initialized: &mut bool, hydrating: bool) {
+    if *initialized {
+        return;
     }
-    if node.is_some() {
-        return Err(JsValue::from_str("unexpected native row"));
+    if !hydrating {
+        #[cfg(feature = "islands")]
+        super::delivery::dispose_tree(container);
+        container.set_text_content(None);
     }
-    Ok(rows)
+    *initialized = true;
 }
 
-type Selection = (u32, u32, String);
-
-/// The focused descendant of `container` and, for an input, its selection.
-fn focused(document: &Document, container: &Element) -> Option<(HtmlElement, Option<Selection>)> {
-    let focused = document
-        .active_element()
-        .filter(|node| container.contains(Some(node)))?
-        .dyn_into::<HtmlElement>()
-        .ok()?;
-    let selection = focused.dyn_ref::<HtmlInputElement>().and_then(|input| {
-        Some((
-            input.selection_start().ok()??,
-            input.selection_end().ok()??,
-            input.selection_direction().ok()??,
-        ))
-    });
-    Some((focused, selection))
-}
-
-// insertBefore can blur a node even when moving it within the same list.
-// Restore focus only if that original node survives.
-fn restore_focus(
-    document: &Document,
+#[inline(never)]
+fn position_scopes(
     container: &Element,
-    focused: Option<(HtmlElement, Option<Selection>)>,
+    scopes: &[Scope],
+    stationary: &[bool],
 ) -> Result<(), JsValue> {
-    let Some((focused, selection)) = focused.filter(|(node, _)| container.contains(Some(node)))
-    else {
-        return Ok(());
-    };
-    if document
-        .active_element()
-        .is_some_and(|node| node.is_same_node(Some(&focused)))
-    {
-        return Ok(());
-    }
-    focused.focus()?;
-    if let (Some(input), Some((start, end, direction))) =
-        (focused.dyn_ref::<HtmlInputElement>(), selection)
-    {
-        input.set_selection_range_with_direction(start, end, &direction)?;
+    for (index, keep) in stationary.iter().enumerate().rev() {
+        if !keep {
+            let anchor = scopes.get(index + 1).map(Scope::first_node);
+            scopes[index].insert_before(container, anchor)?;
+        }
     }
     Ok(())
+}
+
+#[inline(never)]
+fn commit_scopes(scopes: &[Scope], fresh_indices: Option<Vec<usize>>) {
+    let idle = super::commit::is_idle();
+    match fresh_indices.filter(|_| idle) {
+        Some(indices) => {
+            for index in indices {
+                scopes[index].commit();
+            }
+        }
+        None => {
+            for scope in scopes {
+                scope.commit();
+            }
+        }
+    }
 }

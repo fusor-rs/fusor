@@ -2,9 +2,9 @@
 use crate::OwnerHandle;
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Version of the renderer integration contract.
@@ -39,7 +39,7 @@ pub fn construct<S: Scope, T: 'static, E>(
 }
 
 type Factory<S, E> = dyn Fn(&OwnerHandle) -> Result<S, E>;
-type NamedFactories<S, E> = BTreeMap<&'static str, Rc<Factory<S, E>>>;
+type NamedFactories<S, E> = Vec<(&'static str, Rc<Factory<S, E>>)>;
 
 /// A captured child fragment. Its renderer supplies placement and ownership.
 pub struct Children<S, E> {
@@ -65,8 +65,40 @@ impl<S, E> Default for Children<S, E> {
     }
 }
 
+struct IncomingHooks {
+    take: fn(TypeId) -> Option<Box<dyn Any>>,
+    restore: fn(TypeId, Box<dyn Any>),
+}
+
+const INCOMING_HOOKS: IncomingHooks = IncomingHooks {
+    take: take_erased,
+    restore: restore_erased,
+};
+
+static CHILDREN_USED: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
-    static INCOMING: RefCell<BTreeMap<TypeId, Box<dyn Any>>> = const { RefCell::new(BTreeMap::new()) };
+    static HOOKS: Cell<Option<&'static IncomingHooks>> = const { Cell::new(None) };
+    static INCOMING: RefCell<Vec<(TypeId, Box<dyn Any>)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_erased(key: TypeId) -> Option<Box<dyn Any>> {
+    INCOMING.with_borrow_mut(|incoming| {
+        let index = incoming.iter().position(|(existing, _)| *existing == key)?;
+        Some(incoming.swap_remove(index).1)
+    })
+}
+
+fn restore_erased(key: TypeId, value: Box<dyn Any>) {
+    let displaced = INCOMING.with_borrow_mut(|incoming| {
+        if let Some((_, slot)) = incoming.iter_mut().find(|(existing, _)| *existing == key) {
+            Some(std::mem::replace(slot, value))
+        } else {
+            incoming.push((key, value));
+            None
+        }
+    });
+    drop(displaced);
 }
 
 impl<S: 'static, E: 'static> Children<S, E> {
@@ -80,10 +112,17 @@ impl<S: 'static, E: 'static> Children<S, E> {
     /// Replace named fragments with these fragments' unnamed factories.
     /// Unplaced fragments never run; names omitted here are removed.
     pub fn with_named(mut self, slots: impl IntoIterator<Item = (&'static str, Self)>) -> Self {
-        let named: BTreeMap<_, _> = slots
-            .into_iter()
-            .filter_map(|(name, child)| child.factory.map(|factory| (name, factory)))
-            .collect();
+        let mut named: NamedFactories<S, E> = Vec::new();
+        for (name, child) in slots {
+            let Some(factory) = child.factory else {
+                continue;
+            };
+            if let Some((_, existing)) = named.iter_mut().find(|(existing, _)| *existing == name) {
+                *existing = factory;
+            } else {
+                named.push((name, factory));
+            }
+        }
         self.named = (!named.is_empty()).then(|| Rc::new(named));
         self
     }
@@ -91,18 +130,70 @@ impl<S: 'static, E: 'static> Children<S, E> {
     /// Select a named fragment; an omitted name supplies empty children.
     pub fn named(&self, name: &str) -> Self {
         Self {
-            factory: self
-                .named
-                .as_ref()
-                .and_then(|slots| slots.get(name))
-                .cloned(),
+            factory: self.named.as_ref().and_then(|slots| {
+                slots
+                    .iter()
+                    .find(|(slot, _)| *slot == name)
+                    .map(|(_, factory)| factory.clone())
+            }),
             ..Self::default()
         }
     }
 
     /// Take the children supplied to the component currently being constructed.
     pub fn take() -> Self {
-        Self::replace(None).unwrap_or_default()
+        if !CHILDREN_USED.load(Ordering::Relaxed) {
+            return Self::default();
+        }
+        let Some(hooks) = HOOKS.get() else {
+            return Self::default();
+        };
+        (hooks.take)(TypeId::of::<Self>())
+            .map(|value| *value.downcast::<Self>().expect("children context type"))
+            .unwrap_or_default()
+    }
+
+    /// Consume any supplied children when a component has no `<Children>` slots.
+    #[doc(hidden)]
+    #[inline]
+    pub fn discard() {
+        if !CHILDREN_USED.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(hooks) = HOOKS.get() {
+            drop((hooks.take)(TypeId::of::<Self>()));
+        }
+    }
+
+    /// Run `run` with no supplied children, without linking incoming-children
+    /// storage when the binary never passes children.
+    #[doc(hidden)]
+    pub fn without<R>(run: impl FnOnce() -> R) -> R {
+        if !CHILDREN_USED.load(Ordering::Relaxed) {
+            return run();
+        }
+        struct Restore {
+            key: TypeId,
+            restore: fn(TypeId, Box<dyn Any>),
+            previous: Option<Box<dyn Any>>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(previous) = self.previous.take() {
+                    (self.restore)(self.key, previous);
+                }
+            }
+        }
+        let Some(hooks) = HOOKS.get() else {
+            return run();
+        };
+        let key = TypeId::of::<Self>();
+        let _restore = Restore {
+            key,
+            restore: hooks.restore,
+            previous: (hooks.take)(key),
+        };
+        run()
     }
 
     /// Supply children during construction, restoring the previous context on unwind.
@@ -115,6 +206,10 @@ impl<S: 'static, E: 'static> Children<S, E> {
             }
         }
         let supplied = (self.factory.is_some() || self.named.is_some()).then(|| self.clone());
+        if supplied.is_some() {
+            CHILDREN_USED.store(true, Ordering::Relaxed);
+            HOOKS.set(Some(&INCOMING_HOOKS));
+        }
         let _restore = Restore(Self::replace(supplied));
         run()
     }
@@ -124,9 +219,20 @@ impl<S: 'static, E: 'static> Children<S, E> {
     }
 
     fn replace(value: Option<Self>) -> Option<Self> {
-        let previous = INCOMING.with_borrow_mut(|incoming| match value {
-            Some(value) => incoming.insert(TypeId::of::<Self>(), Box::new(value)),
-            None => incoming.remove(&TypeId::of::<Self>()),
+        let key = TypeId::of::<Self>();
+        let previous = INCOMING.with_borrow_mut(|incoming| {
+            let position = incoming.iter().position(|(existing, _)| *existing == key);
+            match (position, value) {
+                (Some(index), Some(value)) => {
+                    Some(std::mem::replace(&mut incoming[index].1, Box::new(value)))
+                }
+                (Some(index), None) => Some(incoming.swap_remove(index).1),
+                (None, Some(value)) => {
+                    incoming.push((key, Box::new(value)));
+                    None
+                }
+                (None, None) => None,
+            }
         });
         // Factory captures may reenter rendering when dropped; release the map first.
         previous.map(|value| *value.downcast::<Self>().expect("children context type"))

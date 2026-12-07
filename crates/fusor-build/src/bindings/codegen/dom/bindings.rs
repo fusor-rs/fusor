@@ -337,25 +337,42 @@ pub(super) fn install(
         .collect();
     let adoptions =
         (!adoptions.is_empty()).then(|| quote! { if __fusor_scope.is_hydrating() { #adoptions } });
-    let ordinary = (!ordinary.is_empty()).then(|| quote! { else { #ordinary } });
-    let install = quote! {
-        #typed_handles
-        #adoptions
-        #shared
-        if __fusor_scope.is_coherent() {
-            __fusor_scope.set_coherent_renderer(move |__fusor_frame| {
-                let __fusor_attempt = __fusor_frame.attempt;
-                #coherent
-                ::std::result::Result::Ok(())
-            });
-        } #ordinary
+    let emit_coherent = ctx.allow_coherent;
+    let install = if !emit_coherent {
+        quote! {
+            #typed_handles
+            #adoptions
+            #shared
+            #ordinary
+        }
+    } else {
+        let ordinary = (!ordinary.is_empty()).then(|| quote! { else { #ordinary } });
+        quote! {
+            #typed_handles
+            #adoptions
+            #shared
+            if __fusor_scope.is_coherent() {
+                __fusor_scope.set_coherent_renderer(move |__fusor_frame| {
+                    let __fusor_attempt = __fusor_frame.attempt;
+                    #coherent
+                    ::std::result::Result::Ok(())
+                });
+            } #ordinary
+        }
     };
     if let Some(bindings) = bundle {
-        quote! {
-            if let ::std::option::Option::Some(__fusor_bundle) = __fusor_nodes.take_binding_bundle() {
+        if !emit_coherent {
+            quote! {
+                let __fusor_bundle = __fusor_nodes.take_binding_bundle().expect("flat binding bundle");
                 #(#bindings)*
-            } else {
-                #install
+            }
+        } else {
+            quote! {
+                if let ::std::option::Option::Some(__fusor_bundle) = __fusor_nodes.take_binding_bundle() {
+                    #(#bindings)*
+                } else {
+                    #install
+                }
             }
         }
     } else {

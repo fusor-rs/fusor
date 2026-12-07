@@ -29,15 +29,82 @@ pub(crate) fn bindgen(
 
 /// Opt-in through `FUSOR_WASM_OPT` only: no download, no `PATH` search. A
 /// failure removes partial output and leaves the staged module untouched.
+/// Always strips non-normative custom metadata sections in release builds.
 pub(crate) fn optimize(path: &Path, mode: BuildMode) -> Result {
     if mode != BuildMode::Release {
         return Ok(());
     }
-    let Some(binary) = env::var_os("FUSOR_WASM_OPT") else {
+    let keep_names = env::var_os("FUSOR_KEEP_WASM_NAMES").is_some_and(|value| value == "1");
+    if let Some(binary) = env::var_os("FUSOR_WASM_OPT") {
+        run_wasm_opt(path, Path::new(&binary), keep_names)?;
+    }
+    strip_custom_metadata(path, keep_names)
+}
+
+/// Remove non-normative custom sections (`producers`, `target_features`, and
+/// `name` unless `keep_names`) from a compiled Wasm module.
+fn strip_custom_metadata(path: &Path, keep_names: bool) -> Result {
+    let bytes = fs::read(path)?;
+    let Some(stripped) = strip_wasm_sections(&bytes, keep_names) else {
         return Ok(());
     };
-    let keep_names = env::var_os("FUSOR_KEEP_WASM_NAMES").is_some_and(|value| value == "1");
-    run_wasm_opt(path, Path::new(&binary), keep_names)
+    if stripped.len() < bytes.len() {
+        fs::write(path, stripped)?;
+    }
+    Ok(())
+}
+
+fn strip_wasm_sections(bytes: &[u8], keep_names: bool) -> Option<Vec<u8>> {
+    if bytes.len() < 8 || &bytes[..4] != b"\0asm" {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..8]);
+    let mut pos = 8;
+    while pos < bytes.len() {
+        let start = pos;
+        let section_id = bytes[pos];
+        pos += 1;
+        let size = read_uleb(bytes, &mut pos)?;
+        let end = pos.checked_add(size)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let drop_section = if section_id == 0 {
+            let mut name_pos = pos;
+            let name_len = read_uleb(bytes, &mut name_pos)?;
+            let name_end = name_pos.checked_add(name_len)?;
+            if name_end > end {
+                return None;
+            }
+            let name = std::str::from_utf8(&bytes[name_pos..name_end]).ok()?;
+            matches!(name, "producers" | "target_features") || (!keep_names && name == "name")
+        } else {
+            false
+        };
+        if !drop_section {
+            out.extend_from_slice(&bytes[start..end]);
+        }
+        pos = end;
+    }
+    Some(out)
+}
+
+fn read_uleb(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut value = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        value |= ((byte & 0x7f) as usize) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift = shift.checked_add(7)?;
+        if shift >= usize::BITS {
+            return None;
+        }
+    }
 }
 
 fn run_wasm_opt(path: &Path, binary: &Path, keep_names: bool) -> Result {

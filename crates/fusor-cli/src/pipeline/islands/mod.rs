@@ -163,6 +163,7 @@ fn build_unit(
         )
     })?;
     wasm::optimize(&destination.join("unit_bg.wasm"), mode)?;
+    super::js::optimize_package(&destination, "unit.js", mode)?;
     fs::write(destination.join("package.json"), "{\"type\":\"module\"}\n")?;
 
     let node = env::var_os("FUSOR_NODE").unwrap_or_else(|| "node".into());

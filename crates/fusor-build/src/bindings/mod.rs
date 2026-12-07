@@ -42,13 +42,20 @@ pub(crate) fn compile(
     rust: &mut String,
     first_component: ComponentId,
     embedded_templates: bool,
+    allow_coherent: bool,
 ) -> Result<Compiled, ExtractError> {
     let plan = parse::parse(source, blocks, first_component)?;
     let app = plan
         .components
         .iter()
         .find_map(|component| component.app().map(|_| component.range.start));
-    let locations = codegen::generate(source, &plan.components, rust, embedded_templates);
+    let locations = codegen::generate(
+        source,
+        &plan.components,
+        rust,
+        embedded_templates,
+        allow_coherent,
+    );
     // Static delivery templates belong to the immutable unit protocol. Ordinary
     // app refresh compares the executable bindings, which precede them.
     let fingerprint = rust.clone();

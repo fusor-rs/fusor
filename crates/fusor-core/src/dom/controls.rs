@@ -11,13 +11,48 @@ use web_sys::{
     Element, HtmlInputElement, HtmlOptionElement, HtmlSelectElement, HtmlTextAreaElement,
 };
 
+trait DynTextValue: 'static {
+    fn text(&self) -> String;
+    fn shows(&self, text: &str) -> bool;
+    fn edit(&self, text: String);
+    fn touch(&self);
+}
+
+impl<V: TextValue> DynTextValue for V {
+    fn text(&self) -> String {
+        TextValue::text(self)
+    }
+    fn shows(&self, text: &str) -> bool {
+        TextValue::shows(self, text)
+    }
+    fn edit(&self, text: String) {
+        TextValue::edit(self, text);
+    }
+    fn touch(&self) {
+        TextValue::touch(self);
+    }
+}
+
+trait DynCheckbox: 'static {
+    fn checked(&self, choice: &str) -> bool;
+    fn check(&self, choice: &str, checked: bool);
+}
+
+impl<V: Checkbox> DynCheckbox for V {
+    fn checked(&self, choice: &str) -> bool {
+        Checkbox::checked(self, choice)
+    }
+    fn check(&self, choice: &str, checked: bool) {
+        Checkbox::check(self, choice, checked);
+    }
+}
+
 fn touch_on_blur(
     scope: &mut Scope,
-    target: impl ElementTarget,
-    value: &impl TextValue,
+    element: &Element,
+    value: Rc<dyn DynTextValue>,
 ) -> Result<(), JsValue> {
-    let value = value.clone();
-    scope.on(target, "blur", move |_| value.touch())
+    scope.on(element, "blur", move |_| value.touch())
 }
 
 /// A control whose `value` property holds the text the user edits.
@@ -32,9 +67,10 @@ impl Text {
         if let Some(input) = element.dyn_ref::<HtmlInputElement>() {
             let kind = input.type_();
             if InputKind::of(&kind) != InputKind::Text {
-                return Err(JsValue::from_str(&format!(
-                    "fusor: bind cannot edit an input of type {kind} as text"
-                )));
+                let mut msg = String::from("fusor: bind cannot edit an input of type ");
+                msg.push_str(&kind);
+                msg.push_str(" as text");
+                return Err(JsValue::from_str(&msg));
             }
             Ok(Self::Input(input.clone()))
         } else if let Some(textarea) = element.dyn_ref::<HtmlTextAreaElement>() {
@@ -81,10 +117,19 @@ pub fn text(
     value: impl TextValue,
 ) -> Result<(), JsValue> {
     let element = target.resolve(scope)?;
+    install_text(scope, element, Rc::new(value))
+}
+
+#[inline(never)]
+fn install_text(
+    scope: &mut Scope,
+    element: Element,
+    value: Rc<dyn DynTextValue>,
+) -> Result<(), JsValue> {
     let control = Text::resolve(&element)?;
     let composing = Rc::new(Cell::new(false));
     let edit = Rc::new({
-        let (value, control) = (value.clone(), control.clone());
+        let (value, control) = (Rc::clone(&value), control.clone());
         move || value.edit(control.value())
     });
     for (event, active) in [("compositionstart", true), ("compositionend", false)] {
@@ -95,7 +140,7 @@ pub fn text(
         })?;
     }
     scope.on(&element, "input", move |_| edit())?;
-    touch_on_blur(scope, &element, &value)?;
+    touch_on_blur(scope, &element, Rc::clone(&value))?;
     scope.bind_dom(move || {
         // Read before checking composition so the effect keeps its dependency.
         if !value.shows(&control.value()) && !composing.get() {
@@ -146,10 +191,19 @@ pub fn select(
     value: impl TextValue,
 ) -> Result<(), JsValue> {
     let select = select_element(scope, target)?;
+    install_select(scope, select, Rc::new(value))
+}
+
+#[inline(never)]
+fn install_select(
+    scope: &mut Scope,
+    select: HtmlSelectElement,
+    value: Rc<dyn DynTextValue>,
+) -> Result<(), JsValue> {
     let element: &Element = select.as_ref();
-    let (control, bound) = (select.clone(), value.clone());
+    let (control, bound) = (select.clone(), Rc::clone(&value));
     scope.on(element, "change", move |_| bound.edit(control.value()))?;
-    touch_on_blur(scope, element, &value)?;
+    touch_on_blur(scope, element, Rc::clone(&value))?;
     scope.bind_dom(move || {
         if !value.shows(&select.value()) {
             select.set_value(&value.text());
@@ -227,9 +281,10 @@ fn toggle_input(
     if InputKind::of(&input.type_()) == kind {
         Ok(input)
     } else {
-        Err(JsValue::from_str(&format!(
-            "fusor: bind expected a {kind:?} input"
-        )))
+        let mut msg = String::from("fusor: bind expected a ");
+        msg.push_str(kind.debug_name());
+        msg.push_str(" input");
+        Err(JsValue::from_str(&msg))
     }
 }
 
@@ -246,14 +301,14 @@ fn adopt_toggle(
 }
 
 /// `choice` is the input's `value` attribute.
-fn toggle(
+#[inline(never)]
+fn install_toggle(
     scope: &mut Scope,
     input: HtmlInputElement,
-    choice: impl Fn() -> String + 'static,
-    value: impl Checkbox,
+    choice: Rc<dyn Fn() -> String>,
+    value: Rc<dyn DynCheckbox>,
 ) -> Result<(), JsValue> {
-    let choice = Rc::new(choice);
-    let (control, chosen, bound) = (input.clone(), choice.clone(), value.clone());
+    let (control, chosen, bound) = (input.clone(), Rc::clone(&choice), Rc::clone(&value));
     scope.on(&input, "change", move |_| {
         bound.check(&chosen(), control.checked())
     })?;
@@ -282,7 +337,7 @@ pub fn checkbox(
     value: impl Checkbox,
 ) -> Result<(), JsValue> {
     let input = toggle_input(scope, target, InputKind::Checkbox)?;
-    toggle(scope, input, choice, value)
+    install_toggle(scope, input, Rc::new(choice), Rc::new(value))
 }
 
 pub fn adopt_radio(
@@ -309,6 +364,16 @@ pub fn radio(
     value: impl TextValue,
 ) -> Result<(), JsValue> {
     let input = toggle_input(scope, target, InputKind::Radio)?;
-    touch_on_blur(scope, &input, &value)?;
-    toggle(scope, input, choice, Radio(value))
+    let value = Rc::new(value);
+    touch_on_blur(
+        scope,
+        input.as_ref(),
+        Rc::clone(&value) as Rc<dyn DynTextValue>,
+    )?;
+    install_toggle(
+        scope,
+        input,
+        Rc::new(choice),
+        Rc::new(Radio((*value).clone())),
+    )
 }

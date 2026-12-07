@@ -35,7 +35,7 @@ pub use range::{Anchors, MountPoint};
 pub use target::{ElementTarget, InputTarget};
 
 use crate::{Effect, Owner, OwnerHandle, batch};
-use std::{cell::RefCell, collections::VecDeque, rc::Rc, thread::LocalKey};
+use std::{cell::RefCell, rc::Rc, thread::LocalKey};
 pub use wasm_bindgen::JsValue;
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{Document, Element, Event, EventTarget, HtmlTemplateElement};
@@ -140,8 +140,7 @@ impl IntoMountError for &str {
 }
 
 pub fn document() -> Result<Document, JsValue> {
-    web_sys::window()
-        .and_then(|window| window.document())
+    strings::browser_document()
         .ok_or_else(|| JsValue::from_str("fusor requires a browser document"))
 }
 
@@ -161,6 +160,7 @@ fn is_html(element: &Element) -> bool {
 }
 
 /// Replace a thread-local for the duration of `run`, restoring it on unwind.
+#[cfg(feature = "islands")]
 fn scoped<T: 'static, R>(
     key: &'static LocalKey<RefCell<T>>,
     value: T,
@@ -181,7 +181,7 @@ fn scoped<T: 'static, R>(
 /// Find or insert an entry in a small FIFO-bounded registry of static metadata.
 /// No registry borrow crosses `make`, which may reenter through JavaScript.
 fn cached<T: Clone + 'static>(
-    registry: &'static LocalKey<RefCell<VecDeque<T>>>,
+    registry: &'static LocalKey<RefCell<Vec<T>>>,
     limit: usize,
     matches: impl Fn(&T) -> bool,
     make: impl FnOnce() -> T,
@@ -194,9 +194,9 @@ fn cached<T: Clone + 'static>(
     let entry = make();
     registry.with_borrow_mut(|entries| {
         if entries.len() >= limit {
-            entries.pop_front();
+            entries.remove(0);
         }
-        entries.push_back(entry.clone());
+        entries.push(entry.clone());
     });
     entry
 }
@@ -260,7 +260,12 @@ impl Handlers {
 }
 
 thread_local! {
-    static HANDLERS: RefCell<Handlers> = RefCell::new(Handlers::default());
+    static HANDLERS: RefCell<Handlers> = const {
+        RefCell::new(Handlers {
+            slots: Vec::new(),
+            free: Vec::new(),
+        })
+    };
     // No registry borrow is held while a handler runs: it may add, remove or
     // dispatch listeners, including its own.
     static DISPATCH: Closure<dyn Fn(u32, u32, Event)> = Closure::new(|slot, generation, event| {
@@ -278,11 +283,34 @@ enum ListenerTarget {
     Bundle(Rc<JsValue>, u32),
 }
 
+fn detach_node(
+    target: &ListenerTarget,
+    event: &strings::EventName,
+    slot: u32,
+) -> Result<(), JsValue> {
+    let ListenerTarget::Node(node) = target else {
+        unreachable!("node listener target");
+    };
+    strings::remove(node, event, slot)
+}
+
+fn detach_bundle(
+    target: &ListenerTarget,
+    event: &strings::EventName,
+    slot: u32,
+) -> Result<(), JsValue> {
+    let ListenerTarget::Bundle(nodes, index) = target else {
+        unreachable!("bundle listener target");
+    };
+    strings::unlisten_bundle(nodes, *index, event, slot)
+}
+
 /// A DOM event listener, removed when dropped.
 pub struct Listener {
     target: ListenerTarget,
     event: strings::EventName,
     registration: HandlerId,
+    detach: fn(&ListenerTarget, &strings::EventName, u32) -> Result<(), JsValue>,
 }
 
 impl Listener {
@@ -293,31 +321,28 @@ impl Listener {
         event: &str,
         handler: impl FnMut(Event) + 'static,
     ) -> Result<Self, JsValue> {
-        Self::attach(ListenerTarget::Node(target), event, handler)
+        Self::attach_node(target, event, Box::new(handler))
     }
 
-    fn attach(
-        target: ListenerTarget,
-        event: &str,
-        handler: impl FnMut(Event) + 'static,
-    ) -> Result<Self, JsValue> {
+    fn register_handler(handler: Box<dyn FnMut(Event)>) -> HandlerId {
         let handler = RefCell::new(handler);
         let handler: Handler = Rc::new(move |event| (handler.borrow_mut())(event));
-        let registration = HANDLERS.with_borrow_mut(|handlers| handlers.insert(handler));
-        let event = strings::EventName::from(event);
-        let listening = DISPATCH.with(|dispatch| match &target {
-            ListenerTarget::Node(node) => {
-                strings::listen(node, &event, dispatch.as_ref(), registration)
-            }
-            ListenerTarget::Bundle(nodes, index) => {
-                strings::listen_bundle(nodes, *index, &event, dispatch.as_ref(), registration)
-            }
-        });
+        HANDLERS.with_borrow_mut(|handlers| handlers.insert(handler))
+    }
+
+    fn finish_attach(
+        target: ListenerTarget,
+        event: strings::EventName,
+        registration: HandlerId,
+        listening: Result<(), JsValue>,
+        detach: fn(&ListenerTarget, &strings::EventName, u32) -> Result<(), JsValue>,
+    ) -> Result<Self, JsValue> {
         match listening {
             Ok(()) => Ok(Self {
                 target,
                 event,
                 registration,
+                detach,
             }),
             Err(error) => {
                 let handler = HANDLERS.with_borrow_mut(|handlers| handlers.remove(registration));
@@ -327,31 +352,82 @@ impl Listener {
         }
     }
 
-    /// Batch the handler's signal writes; skip events while `active` is false.
-    fn batched(
-        target: ListenerTarget,
+    #[inline(never)]
+    fn attach_node(
+        node: EventTarget,
         event: &str,
-        active: impl Fn() -> bool + 'static,
-        mut handler: impl FnMut(Event) + 'static,
+        handler: Box<dyn FnMut(Event)>,
     ) -> Result<Self, JsValue> {
-        Self::attach(target, event, move |event| {
+        let registration = Self::register_handler(handler);
+        let event = strings::EventName::from(event);
+        let listening = DISPATCH
+            .with(|dispatch| strings::listen(&node, &event, dispatch.as_ref(), registration));
+        Self::finish_attach(
+            ListenerTarget::Node(node),
+            event,
+            registration,
+            listening,
+            detach_node,
+        )
+    }
+
+    #[inline(never)]
+    fn attach_bundle(
+        nodes: Rc<JsValue>,
+        index: u32,
+        event: &str,
+        handler: Box<dyn FnMut(Event)>,
+    ) -> Result<Self, JsValue> {
+        let registration = Self::register_handler(handler);
+        let event = strings::EventName::from(event);
+        let listening = DISPATCH.with(|dispatch| {
+            strings::listen_bundle(&nodes, index, &event, dispatch.as_ref(), registration)
+        });
+        Self::finish_attach(
+            ListenerTarget::Bundle(nodes, index),
+            event,
+            registration,
+            listening,
+            detach_bundle,
+        )
+    }
+
+    fn wrap_batched(
+        active: Box<dyn Fn() -> bool>,
+        mut handler: Box<dyn FnMut(Event)>,
+    ) -> Box<dyn FnMut(Event)> {
+        Box::new(move |event| {
             if active() {
                 batch(|| handler(event));
             }
         })
     }
+
+    /// Batch the handler's signal writes; skip events while `active` is false.
+    fn batched_node(
+        node: EventTarget,
+        event: &str,
+        active: Box<dyn Fn() -> bool>,
+        handler: Box<dyn FnMut(Event)>,
+    ) -> Result<Self, JsValue> {
+        Self::attach_node(node, event, Self::wrap_batched(active, handler))
+    }
+
+    fn batched_bundle(
+        nodes: Rc<JsValue>,
+        index: u32,
+        event: &str,
+        active: Box<dyn Fn() -> bool>,
+        handler: Box<dyn FnMut(Event)>,
+    ) -> Result<Self, JsValue> {
+        Self::attach_bundle(nodes, index, event, Self::wrap_batched(active, handler))
+    }
 }
 
 impl Drop for Listener {
+    #[inline(never)]
     fn drop(&mut self) {
-        let removal = match &self.target {
-            ListenerTarget::Node(node) => {
-                strings::remove(node, &self.event, self.registration.slot)
-            }
-            ListenerTarget::Bundle(nodes, index) => {
-                strings::unlisten_bundle(nodes, *index, &self.event, self.registration.slot)
-            }
-        };
+        let removal = (self.detach)(&self.target, &self.event, self.registration.slot);
         let handler = HANDLERS.with_borrow_mut(|handlers| handlers.remove(self.registration));
         drop(handler);
         if let Err(error) = removal {
@@ -367,17 +443,32 @@ pub struct Scope {
     owner: Owner,
     root: Element,
     fragment: Option<MountPoint>,
-    effects: Vec<Effect>,
-    listeners: Vec<Listener>,
+    fragment_ops: Option<&'static range::FragmentOps>,
+    effects: Option<Box<dyn std::any::Any>>,
+    listeners: Option<Box<dyn std::any::Any>>,
     children: Vec<Scope>,
     component_state: Option<Rc<dyn std::any::Any>>,
     retained: Vec<Box<dyn std::any::Any>>,
-    mount_queue: Option<Rc<commit::CommitQueue>>,
     mount_parent: Option<OwnerHandle>,
     remove_on_drop: bool,
-    render_tree: Option<Rc<coherent::Tree>>,
+    render_tree: Option<Rc<dyn std::any::Any>>,
     hydrating: bool,
     hydration_ownership: HydrationOwnership,
+}
+
+/// Construct component state without linking coherent preparation hooks when
+/// the component has no coherent boundaries.
+#[doc(hidden)]
+pub fn construct_direct<T: 'static>(
+    scope: &mut Scope,
+    make: impl FnOnce(OwnerHandle) -> Result<T, JsValue>,
+) -> Result<Rc<T>, JsValue> {
+    #[cfg(feature = "islands")]
+    if delivery::enabled() {
+        return crate::render::construct(scope, make);
+    }
+    let state = make(scope.owner())?;
+    Ok(scope.retain_state(state))
 }
 
 // Generated prepared scopes read their final owner's monotone activation bit.
@@ -400,17 +491,18 @@ impl HydrationOwnership {
 }
 
 impl Drop for Scope {
+    #[inline(never)]
     fn drop(&mut self) {
         self.owner.dispose();
-        self.effects.clear();
-        self.listeners.clear();
+        self.effects = None;
+        self.listeners = None;
         self.children.clear();
         self.retained.clear();
         self.component_state.take();
         let hydrated_owned = self.hydration_ownership.value(&self.owner);
-        if !self.hydrating || hydrated_owned == Some(true) {
-            if let Some(fragment) = &self.fragment {
-                fragment.remove();
+        if !self.is_hydrating() || hydrated_owned == Some(true) {
+            if let (Some(fragment), Some(ops)) = (&self.fragment, self.fragment_ops) {
+                (ops.remove)(fragment);
             }
         }
         if self.remove_on_drop && hydrated_owned.unwrap_or(true) {
@@ -446,23 +538,63 @@ impl Scope {
         Self::with_owner(root, parent.map(Owner::child).unwrap_or_default())
     }
 
-    fn with_owner(root: Element, owner: Owner) -> Self {
+    #[inline(never)]
+    pub(super) fn with_owner(root: Element, owner: Owner) -> Self {
         Self {
             owner,
             root,
             fragment: None,
-            effects: Vec::new(),
-            listeners: Vec::new(),
+            fragment_ops: None,
+            effects: None,
+            listeners: None,
             children: Vec::new(),
             component_state: None,
             retained: Vec::new(),
-            mount_queue: None,
             mount_parent: None,
             remove_on_drop: false,
             render_tree: None,
             hydrating: false,
             hydration_ownership: HydrationOwnership::Untracked,
         }
+    }
+
+    pub(super) fn fragment(&self) -> Option<&MountPoint> {
+        self.fragment.as_ref()
+    }
+
+    pub(super) fn render_tree(&self) -> Option<&Rc<dyn std::any::Any>> {
+        self.render_tree.as_ref()
+    }
+
+    pub(super) fn set_render_tree(&mut self, tree: Option<Rc<dyn std::any::Any>>) {
+        self.render_tree = tree;
+    }
+
+    pub(super) fn push_child(&mut self, child: Scope) {
+        self.children.push(child);
+    }
+
+    #[inline(never)]
+    pub(super) fn push_effect(&mut self, effect: Effect) {
+        self.effects
+            .get_or_insert_with(|| Box::new(Vec::<Effect>::new()))
+            .downcast_mut::<Vec<Effect>>()
+            .expect("scope effects")
+            .push(effect);
+    }
+
+    #[inline(never)]
+    pub(super) fn push_listener(&mut self, listener: Listener) {
+        self.listeners
+            .get_or_insert_with(|| Box::new(Vec::<Listener>::new()))
+            .downcast_mut::<Vec<Listener>>()
+            .expect("scope listeners")
+            .push(listener);
+    }
+
+    pub(super) fn set_fragment(&mut self, fragment: MountPoint) {
+        self.fragment = Some(fragment);
+        self.fragment_ops = Some(&range::FRAGMENT_OPS);
     }
 
     /// Attach to existing, ordinary HTML.
@@ -506,7 +638,7 @@ impl Scope {
     /// The single native root. Fragment components have no root element and
     /// return an error; use `attach` or `attach_at` to place their entire view.
     pub fn root(&self) -> Result<&Element, JsValue> {
-        if self.fragment.is_some() {
+        if self.fragment().is_some() {
             return Err(JsValue::from_str(
                 "fragment components have no single root element",
             ));
@@ -525,7 +657,14 @@ impl Scope {
 
     #[doc(hidden)]
     pub fn is_hydrating(&self) -> bool {
-        self.hydrating
+        #[cfg(feature = "islands")]
+        {
+            self.hydrating
+        }
+        #[cfg(not(feature = "islands"))]
+        {
+            false
+        }
     }
 
     #[doc(hidden)]
@@ -559,7 +698,7 @@ impl Scope {
         self.prepare_coherent(parent);
         #[cfg(feature = "islands")]
         delivery::prepare_preview_owner(&self.owner(), parent);
-        if self.hydrating {
+        if self.is_hydrating() {
             self.hydration_ownership = HydrationOwnership::CurrentOwner;
         }
     }
@@ -587,7 +726,7 @@ impl Scope {
     /// Adopt a component attached to existing markup, retaining its lifetime.
     pub fn adopt(&mut self, child: Scope) {
         child.commit();
-        self.children.push(child);
+        self.push_child(child);
     }
 
     /// Append a component and adopt its lifetime. Dropping the parent detaches
@@ -599,7 +738,7 @@ impl Scope {
     ) -> Result<(), JsValue> {
         child.attach(&target.resolve(self)?)?;
         child.try_commit()?;
-        self.children.push(child);
+        self.push_child(child);
         Ok(())
     }
 

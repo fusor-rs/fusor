@@ -17,7 +17,14 @@ struct Application {
     phase: Phase,
     scope: Option<Rc<Scope>>,
 }
-thread_local! { static APP: RefCell<Application> = RefCell::new(Application::default()); }
+thread_local! {
+    static APP: RefCell<Application> = const {
+        RefCell::new(Application {
+            phase: Phase::Idle,
+            scope: None,
+        })
+    };
+}
 
 struct Transition(bool);
 impl Drop for Transition {

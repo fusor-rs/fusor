@@ -341,6 +341,7 @@ pub(crate) fn generate(
             source,
         },
         false,
+        true,
     );
     rust.push_str(&backend.file().to_string());
     Ok(GeneratedSource {

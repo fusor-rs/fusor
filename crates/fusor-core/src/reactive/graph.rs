@@ -2,7 +2,7 @@
 use super::{CURRENT, EffectInner, NEXT_ID, NEXT_WAVE, QUEUE, memo::MemoNode};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
 
@@ -15,7 +15,10 @@ thread_local! {
 enum Subscribers {
     One(Option<(u64, Weak<Observer>)>),
     Two([(u64, Weak<Observer>); 2]),
-    Many(BTreeMap<u64, Weak<Observer>>),
+    Many {
+        entries: Vec<(u64, Weak<Observer>)>,
+        dead: usize,
+    },
 }
 impl Default for Subscribers {
     fn default() -> Self {
@@ -30,21 +33,24 @@ impl Subscribers {
         observers
     }
 
+    fn as_slice(&self) -> &[(u64, Weak<Observer>)] {
+        match self {
+            Self::One(subscriber) => subscriber.as_slice(),
+            Self::Two(subscribers) => subscribers,
+            Self::Many { entries, .. } => entries,
+        }
+    }
+
     /// Append the live subscribers in ascending ID order.
     fn push_into(&self, pending: &mut VecDeque<Rc<Observer>>) {
-        match self {
-            Self::One(subscriber) => {
-                pending.extend(subscriber.iter().filter_map(|(_, weak)| weak.upgrade()));
-            }
-            Self::Two(subscribers) => {
-                pending.extend(subscribers.iter().filter_map(|(_, weak)| weak.upgrade()));
-            }
-            Self::Many(subscribers) => {
-                pending.extend(subscribers.values().filter_map(Weak::upgrade))
+        for (_, weak) in self.as_slice() {
+            if let Some(observer) = weak.upgrade() {
+                pending.push_back(observer);
             }
         }
     }
 
+    #[inline(never)]
     fn insert(&mut self, id: u64, observer: Weak<Observer>) -> bool {
         match self {
             Self::One(None) => *self = Self::One(Some((id, observer))),
@@ -63,18 +69,32 @@ impl Subscribers {
                 }
                 let [first, second] =
                     std::mem::replace(subscribers, [(0, Weak::new()), (0, Weak::new())]);
-                *self = Self::Many(BTreeMap::from([first, second, (id, observer)]));
+                let mut entries = vec![first, second];
+                let pos = entries.partition_point(|(existing, _)| *existing < id);
+                entries.insert(pos, (id, observer));
+                *self = Self::Many { entries, dead: 0 };
             }
-            Self::Many(subscribers) => match subscribers.entry(id) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(observer);
+            Self::Many { entries, dead } => {
+                if entries.last().is_none_or(|(last, _)| *last < id) {
+                    entries.push((id, observer));
+                    return true;
                 }
-                std::collections::btree_map::Entry::Occupied(_) => return false,
-            },
+                match entries.binary_search_by_key(&id, |(existing, _)| *existing) {
+                    Ok(index) => {
+                        if entries[index].1.strong_count() != 0 {
+                            return false;
+                        }
+                        entries[index].1 = observer;
+                        *dead = dead.saturating_sub(1);
+                    }
+                    Err(index) => entries.insert(index, (id, observer)),
+                }
+            }
         }
         true
     }
 
+    #[inline(never)]
     fn remove(&mut self, id: &u64) {
         match self {
             Self::One(subscriber) => {
@@ -88,8 +108,15 @@ impl Subscribers {
                     *self = Self::One(Some(survivor));
                 }
             }
-            Self::Many(subscribers) => {
-                subscribers.remove(id);
+            Self::Many { entries, dead } => {
+                if let Ok(index) = entries.binary_search_by_key(id, |(existing, _)| *existing) {
+                    entries[index].1 = Weak::new();
+                    *dead += 1;
+                    if *dead >= 32 && *dead >= entries.len() / 2 {
+                        entries.retain(|(_, weak)| weak.strong_count() != 0);
+                        *dead = 0;
+                    }
+                }
             }
         }
     }
@@ -190,6 +217,7 @@ enum Dependencies {
 }
 
 impl Dependencies {
+    #[inline(never)]
     fn push(&mut self, dependency: Dependency) {
         if let Self::Many(dependencies) = self {
             return dependencies.push(dependency);
@@ -284,6 +312,7 @@ impl Observer {
         })
     }
 
+    #[inline(never)]
     pub fn unsubscribe(&self) {
         self.reuse.set(NO_REUSE);
         for dependency in self.dependencies.take().as_slice() {
@@ -300,6 +329,7 @@ impl Observer {
         Run(self)
     }
 
+    #[inline(never)]
     fn release_from(&self, length: usize) {
         let released = self.dependencies.borrow_mut().split_off(length);
         for dependency in &released {
@@ -436,11 +466,11 @@ mod subscriber_tests {
         subscribers.insert(third.id, Rc::downgrade(&third));
         subscribers.insert(first.id, Rc::downgrade(&first));
         subscribers.insert(second.id, Rc::downgrade(&second));
-        assert!(matches!(subscribers, Subscribers::Many(_)));
+        assert!(matches!(subscribers, Subscribers::Many { .. }));
         assert_eq!(ids(&subscribers), [first.id, second.id, third.id]);
         assert!(!subscribers.insert(second.id, Weak::new()));
         subscribers.remove(&second.id);
-        assert!(matches!(subscribers, Subscribers::Many(_)));
+        assert!(matches!(subscribers, Subscribers::Many { .. }));
         assert_eq!(ids(&subscribers), [first.id, third.id]);
     }
 
@@ -457,7 +487,7 @@ mod subscriber_tests {
         assert_eq!(ids(&subscribers), [first.id]);
         let third = observer();
         assert!(subscribers.insert(third.id, Rc::downgrade(&third)));
-        assert!(matches!(subscribers, Subscribers::Many(_)));
+        assert!(matches!(subscribers, Subscribers::Many { .. }));
         assert_eq!(ids(&subscribers), [first.id, third.id]);
     }
 }

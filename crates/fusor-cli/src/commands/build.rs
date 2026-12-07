@@ -146,6 +146,7 @@ fn application(
         &format!("{prefix}/{}", layout::PACKAGE),
         mode == BuildMode::Release,
     )?)?;
+    pipeline::js::optimize_package(&package, layout::APP_MODULE, mode)?;
     let page = Page {
         artifact: &compilation.manifest,
         libraries: &compilation.libraries,
@@ -207,6 +208,8 @@ fn write_boot(
         layout::PACKAGE,
         layout::APP_MODULE
     ));
-    fs::write(publication.generated().join(layout::BOOT_MODULE), boot)?;
+    let boot_path = publication.generated().join(layout::BOOT_MODULE);
+    fs::write(&boot_path, boot)?;
+    pipeline::js::minify_file(&boot_path, mode)?;
     Ok(())
 }

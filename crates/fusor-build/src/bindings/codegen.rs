@@ -54,8 +54,11 @@ struct Ctx<'a> {
     runtime: &'a Runtime,
     /// An enclosing await exposes a ready value to nested factories.
     ready: bool,
+    /// Whether this component or an inline/captured descendant reads `<Children>`.
+    has_children: bool,
     mode: OperationMode,
     embedded_templates: bool,
+    allow_coherent: bool,
 }
 
 impl Ctx<'_> {
@@ -66,32 +69,72 @@ impl Ctx<'_> {
         self.ready
             .then(|| quote! { #[allow(unused_variables, reason = "template scope bindings may be unused")] let ready = ::std::rc::Rc::clone(&ready); })
     }
+    fn clone_children(self) -> Option<TokenStream> {
+        self.has_children
+            .then(|| quote! { let __fusor_children = __fusor_children.clone(); })
+    }
+}
+
+fn uses_children(component: &Component, components: &[Component]) -> bool {
+    Binding::walk(&component.bindings)
+        .into_iter()
+        .any(|binding| match binding {
+            Binding::Children { .. } => true,
+            Binding::Branch { cases, .. } => cases
+                .iter()
+                .any(|case| uses_children(&components[case.body], components)),
+            Binding::ForEach { body, .. } => uses_children(&components[*body], components),
+            Binding::Router { routes, .. } => routes
+                .iter()
+                .any(|route| uses_children(&components[route.body], components)),
+            Binding::Invocation {
+                children, inputs, ..
+            } => {
+                children
+                    .iter()
+                    .any(|child| uses_children(&components[child.body], components))
+                    || inputs.iter().any(|input| match input.value {
+                        InputValue::Content { component, .. } => {
+                            uses_children(&components[component], components)
+                        }
+                        _ => false,
+                    })
+            }
+            _ => false,
+        })
 }
 
 /// Give each binding closure its lexical locals, ready value, state and children.
 fn captures(span: Span, ctx: Ctx, locals: &[Rust]) -> TokenStream {
     let locals = clone_locals(locals);
     let ready = ctx.clone_ready();
+    let children = ctx.clone_children();
     quote_spanned! {span=>
         #locals
         #ready
         #[allow(unused_variables, reason = "template scope bindings may be unused")] let state = ::std::rc::Rc::clone(&state);
-        let __fusor_children = __fusor_children.clone();
+        #children
     }
 }
 
 /// Capture state and children for a reusable factory; `restore` rebinds each call.
-fn handoff(span: Span, state: TokenStream) -> TokenStream {
+fn handoff(span: Span, state: TokenStream, ctx: Ctx) -> TokenStream {
+    let forward = ctx
+        .has_children
+        .then(|| quote! { let __fusor_forward = __fusor_children.clone(); });
     quote_spanned! {span=>
         let __fusor_capture = ::std::rc::Rc::clone(#state);
-        let __fusor_forward = __fusor_children.clone();
+        #forward
     }
 }
 
-fn restore(span: Span) -> TokenStream {
+fn restore(span: Span, ctx: Ctx) -> TokenStream {
+    let children = ctx
+        .has_children
+        .then(|| quote! { let __fusor_children = __fusor_forward.clone(); });
     quote_spanned! {span=>
         #[allow(unused_variables, reason = "template scope bindings may be unused")] let state = ::std::rc::Rc::clone(&__fusor_capture);
-        let __fusor_children = __fusor_forward.clone();
+        #children
     }
 }
 
@@ -108,9 +151,17 @@ fn captured(prepare: &TokenStream, ctx: Ctx) -> TokenStream {
 fn incoming_children(component: &Component, ctx: Ctx) -> TokenStream {
     let children = &ctx.runtime.children;
     if component.capture().is_none() && !component.inline() {
-        quote! { let __fusor_children = #children::take(); }
-    } else {
+        if ctx.has_children {
+            quote! { let __fusor_children = #children::take(); }
+        } else if component.app().is_some() {
+            TokenStream::new()
+        } else {
+            quote! { let _ = #children::take(); }
+        }
+    } else if ctx.has_children {
         quote! { let __fusor_children = __fusor_children.clone(); }
+    } else {
+        TokenStream::new()
     }
 }
 
@@ -156,8 +207,8 @@ fn child_factory(index: Option<usize>, ctx: Ctx) -> TokenStream {
     let expose_ready = ctx
         .ready
         .then(|| quote! { #[allow(unused_variables, reason = "template scope bindings may be unused")] let ready = ::std::rc::Rc::clone(&__fusor_ready); });
-    let handoff = handoff(Span::call_site(), quote! { &state });
-    let restore = restore(Span::call_site());
+    let handoff = handoff(Span::call_site(), quote! { &state }, ctx);
+    let restore = restore(Span::call_site(), ctx);
     quote! {{
         #handoff
         #capture_ready
@@ -347,6 +398,7 @@ fn branch(item: &Binding, ctx: Ctx, locals: &[Rust]) -> (TokenStream, OperationK
     let capture_ready = ctx.clone_ready();
     let scope = &ctx.runtime.scope;
     let error = &ctx.runtime.error;
+    let children_clone = ctx.clone_children();
     let setup = quote_spanned! {span=>
         let (#read, #prepare) = {
             // Give rustc the selection payload before checking projections
@@ -362,7 +414,7 @@ fn branch(item: &Binding, ctx: Ctx, locals: &[Rust]) -> (TokenStream, OperationK
             }
             let __fusor_read_state = ::std::rc::Rc::clone(&state);
             let __fusor_capture = ::std::rc::Rc::clone(&state);
-            let __fusor_children = __fusor_children.clone();
+            #children_clone
             __fusor_branch_parts(
                 { #clones #capture_ready move || { #[allow(unused_variables, reason = "template scope bindings may be unused")] let state = &__fusor_read_state; #selection } },
                 { #clones #capture_ready move |__fusor_case, __fusor_data, __fusor_parent| {
@@ -423,6 +475,7 @@ fn list(item: &Binding, ctx: Ctx, locals: &[Rust]) -> (TokenStream, OperationKin
     let clones = clone_locals(locals);
     let scope = &ctx.runtime.scope;
     let error = &ctx.runtime.error;
+    let children_clone = ctx.clone_children();
     let setup = quote_spanned! {span=>
         let (#read, #key_fn, #prepare) = {
             fn __fusor_list_parts<T, K, R, KF, F>(read: R, key: KF, prepare: F) -> (R, KF, F)
@@ -440,7 +493,7 @@ fn list(item: &Binding, ctx: Ctx, locals: &[Rust]) -> (TokenStream, OperationKin
             let __fusor_read_state = ::std::rc::Rc::clone(&state);
             let __fusor_key_state = ::std::rc::Rc::clone(&state);
             let __fusor_row_state = ::std::rc::Rc::clone(&state);
-            let __fusor_children = __fusor_children.clone();
+            #children_clone
             __fusor_list_parts(
                 { #clones move || { #read_ready #[allow(unused_variables, reason = "template scope bindings may be unused")] let state = &__fusor_read_state; #values({ #items }) } },
                 { #clones move |entry| { #key_ready #[allow(unused_variables, reason = "template scope bindings may be unused")] let state = &__fusor_key_state; #value_key(entry, #key) } },
@@ -495,12 +548,13 @@ fn invocation(binding: &Binding, children: TokenStream, ctx: Ctx, locals: &[Rust
         },
         ctx.mode,
     );
+    let children_clone = ctx.clone_children();
     quote_spanned! {span=> {
         #local_clones
         let __fusor_identity_state = ::std::rc::Rc::clone(&state);
         let __fusor_child_state = ::std::rc::Rc::clone(&state);
         let __fusor_supplied = #children;
-        let __fusor_children = __fusor_children.clone();
+        #children_clone
         #mount
     }}
 }
@@ -533,8 +587,8 @@ fn router(routes: &[RouteBranch], ctx: Ctx, locals: &[Rust]) -> OperationKind {
                     };
                 }
             });
-            let handoff = handoff(Span::call_site(), quote! { &state });
-            let restore = restore(Span::call_site());
+            let handoff = handoff(Span::call_site(), quote! { &state }, ctx);
+            let restore = restore(Span::call_site(), ctx);
             crate::backend::Route {
                 pattern: route.path.clone(),
                 prepare: quote! {{
@@ -563,8 +617,8 @@ fn construct_inputs(span: Span, ty: &Rust, inputs: &[Input], ctx: Ctx) -> TokenS
         } => {
             let prepare = ctx.component(*index);
             let span = origin.span();
-            let handoff = handoff(span, quote_spanned! {span=> state });
-            let restore = restore(span);
+            let handoff = handoff(span, quote_spanned! {span=> state }, ctx);
+            let restore = restore(span, ctx);
             let content = ctx.backend.content(quote! { move |__fusor_parent| {
                 #restore
                 #prepare
@@ -597,8 +651,16 @@ pub(super) fn generate(
     components: &[Component],
     rust: &mut String,
     embedded_templates: bool,
+    allow_coherent: bool,
 ) -> Vec<BindingLocation> {
-    generate_using(source, components, rust, &DomBackend, embedded_templates)
+    generate_using(
+        source,
+        components,
+        rust,
+        &DomBackend,
+        embedded_templates,
+        allow_coherent,
+    )
 }
 
 fn generate_using(
@@ -607,6 +669,7 @@ fn generate_using(
     rust: &mut String,
     backend: &dyn CompilerBackend,
     embedded_templates: bool,
+    allow_coherent: bool,
 ) -> Vec<BindingLocation> {
     let runtime = backend.runtime();
     let ctx = Ctx {
@@ -614,8 +677,10 @@ fn generate_using(
         backend,
         runtime: &runtime,
         ready: false,
+        has_children: false,
         mode: OperationMode::Reactive,
         embedded_templates,
+        allow_coherent,
     };
     let mut origins = Origins::default();
     for component in components {
@@ -632,10 +697,14 @@ fn generate_using(
         .iter()
         .filter(|item| !item.inline() && item.capture().is_none())
     {
+        let item_ctx = Ctx {
+            has_children: uses_children(item, components),
+            ..ctx
+        };
         locations.extend(tokens::emit(
             source,
             rust,
-            ctx.backend.component(item, ctx),
+            ctx.backend.component(item, item_ctx),
             &origins,
             item.ty.offset,
         ));
@@ -721,11 +790,17 @@ mod tests {
         let source = NESTED_FACTORIES;
         let plan = crate::bindings::parse::parse(source, &[], ComponentId::new(0)).unwrap();
         let mut direct = String::new();
-        let direct_origins = generate(source, &plan.components, &mut direct, false);
+        let direct_origins = generate(source, &plan.components, &mut direct, false, true);
         let recorder = RecordingDom::default();
         let mut delegated = String::new();
-        let delegated_origins =
-            generate_using(source, &plan.components, &mut delegated, &recorder, false);
+        let delegated_origins = generate_using(
+            source,
+            &plan.components,
+            &mut delegated,
+            &recorder,
+            false,
+            true,
+        );
 
         assert_eq!(delegated, direct);
         assert_eq!(delegated_origins, direct_origins);

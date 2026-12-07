@@ -1,11 +1,10 @@
 use crate::coherence::Error;
 
 use super::{Frame, RenderSlot, SlotId, Structure, allowed, error, visit};
-use crate::dom::{Children, MountPoint, Scope, TemplateComponent};
+use crate::dom::{Children, MountPoint, Scope, TemplateComponent, reconcile};
 use crate::{OwnerHandle, Signal, coherence::Attempt, signal, versions::Versions};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
     rc::Rc,
 };
 use wasm_bindgen::JsValue;
@@ -72,13 +71,15 @@ impl<T: Clone> EpochSlot<Option<T>> {
 impl Frame<'_> {
     /// The typed state of `id`, created on first use.
     fn slot<S: Default + 'static>(&self, id: SlotId, changed: &str) -> Result<Rc<S>, Error> {
-        let state = self
-            .tree
-            .slots
-            .borrow_mut()
-            .entry(id)
-            .or_insert_with(|| Rc::new(S::default()))
-            .clone();
+        let mut slots = self.tree.slots.borrow_mut();
+        let state = if let Some((_, existing)) = slots.iter().find(|(existing, _)| *existing == id)
+        {
+            existing.clone()
+        } else {
+            let created: Rc<dyn std::any::Any> = Rc::new(S::default());
+            slots.push((id, created.clone()));
+            created
+        };
         state.downcast::<S>().map_err(|_| changed.into())
     }
 
@@ -115,17 +116,14 @@ impl Frame<'_> {
                         let scope = children
                             .with(|| C::prepare(&self.tree.owner, make))
                             .map_err(error)?;
-                        if scope.render_tree.is_none() {
+                        if scope.render_tree().is_none() {
                             return Err("a coherent child requires generated HTML bindings".into());
                         }
                         Rc::new(scope)
                     }
                 };
-                visit(
-                    instance.render_tree.as_ref().expect("validated"),
-                    self.attempt,
-                    self.publication,
-                )?;
+                let tree = instance.coherent_tree().expect("validated");
+                visit(&tree, self.attempt, self.publication)?;
                 Some((key, instance))
             }
         };
@@ -207,14 +205,10 @@ impl Frame<'_> {
                 .map(Rc::new),
         };
         if let Some(scope) = scope {
-            visit(
-                scope
-                    .render_tree
-                    .as_ref()
-                    .ok_or("children require generated coherent HTML")?,
-                self.attempt,
-                self.publication,
-            )?;
+            let tree = scope
+                .coherent_tree()
+                .ok_or("children require generated coherent HTML")?;
+            visit(&tree, self.attempt, self.publication)?;
             state.propose(Some(scope.clone()));
             self.publication.structures.push(Box::new(ChildrenPlan {
                 target: target.clone(),
@@ -238,11 +232,7 @@ impl Structure for ChildrenPlan {
         self.scope.finish_prepare().map_err(error)
     }
     fn apply(&self) -> Result<(), Error> {
-        let fragment = self
-            .scope
-            .fragment
-            .as_ref()
-            .ok_or("missing children range")?;
+        let fragment = self.scope.fragment().ok_or("missing children range")?;
         if !self.target.precedes_end(&fragment.end) {
             self.scope.attach_fragment(&self.target).map_err(error)?;
         }
@@ -274,7 +264,7 @@ impl Frame<'_> {
             None => {
                 let value = signal(data.clone());
                 let scope = prepare(key, value.clone(), &self.tree.owner).map_err(error)?;
-                if scope.render_tree.is_none() {
+                if scope.render_tree().is_none() {
                     return Err("coherent branches require generated HTML".into());
                 }
                 (value, Rc::new(scope))
@@ -282,11 +272,8 @@ impl Frame<'_> {
         };
         let data = Rc::new(data);
         value.with_render_value(data.clone(), inputs, || {
-            visit(
-                scope.render_tree.as_ref().expect("validated"),
-                self.attempt,
-                self.publication,
-            )
+            let tree = scope.coherent_tree().expect("validated");
+            visit(&tree, self.attempt, self.publication)
         })?;
         let next = (key, value, scope);
         state.propose(Some(next.clone()));
@@ -317,19 +304,13 @@ impl<T: Clone + PartialEq + 'static> Structure for BranchPlan<T> {
         self.next.2.finish_prepare().map_err(error)
     }
     fn apply(&self) -> Result<(), Error> {
-        let fragment = self
-            .next
-            .2
-            .fragment
-            .as_ref()
-            .ok_or("missing branch range")?;
+        let fragment = self.next.2.fragment().ok_or("missing branch range")?;
         if !self.target.precedes_end(&fragment.end) {
             self.next.2.attach_fragment(&self.target).map_err(error)?;
         }
         if let Some((_, _, old)) = self.state.current.borrow().as_ref() {
             if !Rc::ptr_eq(old, &self.next.2) {
-                old.fragment
-                    .as_ref()
+                old.fragment()
                     .ok_or("missing previous branch range")?
                     .remove();
             }
@@ -356,18 +337,19 @@ impl Frame<'_> {
         T: Clone,
         K: Ord,
     {
-        let existing = state
-            .current
-            .borrow()
-            .get(key)
-            .cloned()
-            .or_else(|| state.candidate.borrow().get(key).cloned());
+        let lookup = |rows: &Rows<K, T>| {
+            rows.binary_search_by(|(existing, _)| existing.cmp(key))
+                .ok()
+                .map(|index| rows[index].1.clone())
+        };
+        let existing =
+            lookup(&state.current.borrow()).or_else(|| lookup(&state.candidate.borrow()));
         if let Some(existing) = existing {
             return Ok(existing);
         }
         let value = signal(item.clone());
         let scope = render(value.clone(), &self.tree.owner).map_err(error)?;
-        if scope.render_tree.is_none() {
+        if scope.render_tree().is_none() {
             return Err("coherent rows require generated HTML bindings".into());
         }
         Ok((value, Rc::new(scope)))
@@ -390,36 +372,35 @@ impl Frame<'_> {
         allowed(container)?;
         let (items, inputs) = Versions::capture(items);
         let keys: Vec<_> = items.iter().map(key).collect();
-        if keys.iter().collect::<std::collections::BTreeSet<_>>().len() != keys.len() {
+        let Some(unique) = reconcile::SortedKeys::new(&keys) else {
             return Err("duplicate key in coherent list".into());
-        }
+        };
         let state: Rc<ListSlot<K, T>> =
             self.slot(SlotId::List(slot), "coherent list item/key type changed")?;
         state.begin(self.attempt);
-        let mut next = BTreeMap::new();
-        let mut updates = Vec::new();
+        let mut next: Rows<K, T> = Vec::with_capacity(keys.len());
+        let mut updates = Vec::with_capacity(keys.len());
+        let mut order = Vec::with_capacity(keys.len());
         for (key, item) in keys.iter().zip(items) {
             let (value, scope) = self.prepare_row(&state, key, &item, &render)?;
             let item = Rc::new(item);
             value.with_render_value(item.clone(), inputs.clone(), || {
-                visit(
-                    scope.render_tree.as_ref().expect("validated"),
-                    self.attempt,
-                    self.publication,
-                )
+                let tree = scope.coherent_tree().expect("validated");
+                visit(&tree, self.attempt, self.publication)
             })?;
             updates.push((value.clone(), item));
-            next.insert(key.clone(), (value, scope));
+            order.push(scope.clone());
+            next.push((key.clone(), (value, scope)));
         }
+        reconcile::sort_by(&mut next, |a, b| a.0 < b.0);
         state.propose(next.clone());
         let remove = state
             .current
             .borrow()
             .iter()
-            .filter(|(key, _)| !next.contains_key(*key))
+            .filter(|(key, _)| !unique.contains(key))
             .map(|(_, (_, scope))| scope.clone())
             .collect();
-        let order = keys.iter().map(|key| next[key].1.clone()).collect();
         self.publication.structures.push(Box::new(ListPlan {
             container: container.clone(),
             state,
@@ -432,7 +413,7 @@ impl Frame<'_> {
     }
 }
 
-type Rows<K, T> = BTreeMap<K, (Signal<T>, Rc<Scope>)>;
+type Rows<K, T> = Vec<(K, (Signal<T>, Rc<Scope>))>;
 type ListSlot<K, T> = EpochSlot<Rows<K, T>>;
 struct ListPlan<K, T> {
     container: Element,
@@ -447,7 +428,7 @@ impl<K: Ord + Clone + 'static, T: Clone + PartialEq + 'static> Structure for Lis
         for scope in &self.remove {
             scope.validate_nodes().map_err(error)?;
         }
-        for (_, scope) in self.next.values() {
+        for (_, (_, scope)) in &self.next {
             scope.validate_nodes().map_err(error)?;
             scope.finish_prepare().map_err(error)?;
         }
@@ -476,7 +457,7 @@ impl<K: Ord + Clone + 'static, T: Clone + PartialEq + 'static> Structure for Lis
         for (value, item) in self.updates {
             value.set((*item).clone());
         }
-        for (_, scope) in self.next.values() {
+        for (_, (_, scope)) in &self.next {
             scope.commit();
         }
         drop(old);

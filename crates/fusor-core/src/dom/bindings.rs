@@ -1,16 +1,52 @@
-use super::{
-    ElementTarget, InputTarget, JsValue, Listener, ListenerTarget, Scope, strings, text_value,
-};
-use crate::{Effect, effect};
+use super::{ElementTarget, InputTarget, JsValue, Listener, Scope, strings, text_value};
+use crate::Effect;
 use std::{cell::RefCell, rc::Rc};
-use web_sys::{Element, Event, Text};
+use web_sys::{Element, Event, EventTarget, Text};
+
+#[inline(never)]
+fn apply_text_value(text: &Text, value: text_value::Output) {
+    match value {
+        text_value::Output::String(value) => strings::set_text_if_changed(text, &value),
+        text_value::Output::Integer(value) => strings::set_integer_text_if_changed(text, value),
+    }
+}
+
+#[inline(never)]
+fn apply_attr(node: &Element, name: &str, value: Option<String>) -> Result<(), JsValue> {
+    match value {
+        Some(value) => node.set_attribute(name, &value),
+        None => node.remove_attribute(name),
+    }
+}
+
+#[inline(never)]
+fn apply_attr_value(
+    node: &Element,
+    name: &str,
+    value: Option<text_value::Output>,
+) -> Result<(), JsValue> {
+    match value {
+        Some(text_value::Output::String(value)) => node.set_attribute(name, &value),
+        Some(text_value::Output::Integer(value)) => {
+            strings::set_integer_attribute(node, name, value)
+        }
+        None => node.remove_attribute(name),
+    }
+}
+
+#[inline(never)]
+fn apply_class(node: &Element, name: &str, active: bool) -> Result<(), JsValue> {
+    node.class_list()
+        .toggle_with_force(name, active)
+        .map(|_| ())
+}
 
 impl Scope {
     pub(super) fn bind(
         &mut self,
         update: impl FnMut() -> Result<(), JsValue> + 'static,
     ) -> Result<(), JsValue> {
-        self.bind_internal(update, false)
+        self.bind_internal(Box::new(update), false)
     }
 
     /// Generated and standard-library DOM effects join attachment validation.
@@ -20,19 +56,20 @@ impl Scope {
         &mut self,
         update: impl FnMut() -> Result<(), JsValue> + 'static,
     ) -> Result<(), JsValue> {
-        self.bind_internal(update, self.hydrating)
+        self.bind_internal(Box::new(update), self.is_hydrating())
     }
 
+    #[inline(never)]
     fn bind_internal(
         &mut self,
-        mut update: impl FnMut() -> Result<(), JsValue> + 'static,
+        mut update: Box<dyn FnMut() -> Result<(), JsValue>>,
         deferred: bool,
     ) -> Result<(), JsValue> {
         let first_error = Rc::new(RefCell::new(None));
         let captured = first_error.clone();
         let mut first = true;
         let owner = self.owner();
-        let callback = move || {
+        let callback = Box::new(move || {
             if owner.is_disposed() {
                 return;
             }
@@ -44,33 +81,24 @@ impl Scope {
                 }
             }
             first = false;
-        };
+        });
         let errors = first_error.clone();
-        let binding = self.install_effect(deferred, callback, move || {
-            errors.take().map_or(Ok(()), Err)
-        })?;
+        let binding = self.install_effect(
+            deferred,
+            callback,
+            Box::new(move || errors.take().map_or(Ok(()), Err)),
+        )?;
         if let Some(error) = first_error.take() {
             return Err(error);
         }
-        self.effects.push(binding);
+        self.push_effect(binding);
         Ok(())
     }
 
-    // Native Text writes use a non-catching host helper and cannot return a
-    // JsValue error. Keep the same effect/commit lifecycle without allocating
-    // shared first-error storage for a result that is always successful.
-    pub(super) fn bind_dom_infallible(
-        &mut self,
-        mut update: impl FnMut() + 'static,
-    ) -> Result<(), JsValue> {
-        let owner = self.owner();
-        let callback = move || {
-            if !owner.is_disposed() {
-                update();
-            }
-        };
-        let binding = self.install_effect(self.hydrating, callback, || Ok(()))?;
-        self.effects.push(binding);
+    #[inline(never)]
+    pub(super) fn push_dom_effect(&mut self, callback: Box<dyn FnMut()>) -> Result<(), JsValue> {
+        let binding = self.install_effect(self.is_hydrating(), callback, Box::new(|| Ok(())))?;
+        self.push_effect(binding);
         Ok(())
     }
 
@@ -79,19 +107,27 @@ impl Scope {
     fn install_effect(
         &mut self,
         deferred: bool,
-        callback: impl FnMut() + 'static,
-        initialized: impl FnOnce() -> Result<(), JsValue> + 'static,
+        callback: Box<dyn FnMut()>,
+        initialized: Box<dyn FnOnce() -> Result<(), JsValue>>,
     ) -> Result<Effect, JsValue> {
-        if !deferred {
-            return Ok(effect(callback));
+        #[cfg(not(feature = "islands"))]
+        {
+            let _ = (deferred, initialized);
+            Ok(crate::reactive::effect_boxed(callback))
         }
-        let binding = crate::reactive::prepared_effect(callback);
-        let initialize = binding.initializer();
-        self.before_commit(move || {
-            initialize();
-            initialized()
-        })?;
-        Ok(binding)
+        #[cfg(feature = "islands")]
+        {
+            if !deferred {
+                return Ok(crate::reactive::effect_boxed(callback));
+            }
+            let binding = crate::reactive::prepared_effect_boxed(callback);
+            let initialize = binding.initializer();
+            self.before_commit(move || {
+                initialize();
+                initialized()
+            })?;
+            Ok(binding)
+        }
     }
 
     /// Replace a text leaf's content reactively. Values are text, never HTML.
@@ -125,8 +161,22 @@ impl Scope {
         text: &Text,
         read: impl Fn() -> String + 'static,
     ) -> Result<(), JsValue> {
+        self.bind_text_node_string(text, Box::new(read))
+    }
+
+    #[inline(never)]
+    fn bind_text_node_string(
+        &mut self,
+        text: &Text,
+        read: Box<dyn Fn() -> String>,
+    ) -> Result<(), JsValue> {
         let text = text.clone();
-        self.bind_dom_infallible(move || strings::set_text_if_changed(&text, &read()))
+        let owner = self.owner();
+        self.push_dom_effect(Box::new(move || {
+            if !owner.is_disposed() {
+                strings::set_text_if_changed(&text, &read());
+            }
+        }))
     }
 
     #[doc(hidden)]
@@ -135,13 +185,22 @@ impl Scope {
         text: &Text,
         read: impl Fn() -> text_value::Output + 'static,
     ) -> Result<(), JsValue> {
+        self.bind_text_node_value(text, Box::new(read))
+    }
+
+    #[inline(never)]
+    fn bind_text_node_value(
+        &mut self,
+        text: &Text,
+        read: Box<dyn Fn() -> text_value::Output>,
+    ) -> Result<(), JsValue> {
         let text = text.clone();
-        self.bind_dom_infallible(move || match read() {
-            text_value::Output::String(value) => strings::set_text_if_changed(&text, &value),
-            text_value::Output::Integer(value) => {
-                strings::set_integer_text_if_changed(&text, value)
+        let owner = self.owner();
+        self.push_dom_effect(Box::new(move || {
+            if !owner.is_disposed() {
+                apply_text_value(&text, read());
             }
-        })
+        }))
     }
 
     /// Bind an attribute. `None` removes it, including boolean attributes.
@@ -152,11 +211,17 @@ impl Scope {
         read: impl Fn() -> Option<String> + 'static,
     ) -> Result<(), JsValue> {
         let node = target.resolve(self)?;
-        let name = name.to_owned();
-        self.bind_dom(move || match read() {
-            Some(value) => node.set_attribute(&name, &value),
-            None => node.remove_attribute(&name),
-        })
+        self.bind_attr(node, name.to_owned(), Box::new(read))
+    }
+
+    #[inline(never)]
+    fn bind_attr(
+        &mut self,
+        node: Element,
+        name: String,
+        read: Box<dyn Fn() -> Option<String>>,
+    ) -> Result<(), JsValue> {
+        self.bind_dom(move || apply_attr(&node, &name, read()))
     }
 
     /// Compiler entry point for a lone attribute interpolation, with the text
@@ -169,14 +234,17 @@ impl Scope {
         read: impl Fn() -> Option<text_value::Output> + 'static,
     ) -> Result<(), JsValue> {
         let node = target.resolve(self)?;
-        let name = name.to_owned();
-        self.bind_dom(move || match read() {
-            Some(text_value::Output::String(value)) => node.set_attribute(&name, &value),
-            Some(text_value::Output::Integer(value)) => {
-                strings::set_integer_attribute(&node, &name, value)
-            }
-            None => node.remove_attribute(&name),
-        })
+        self.bind_attr_value(node, name.to_owned(), Box::new(read))
+    }
+
+    #[inline(never)]
+    fn bind_attr_value(
+        &mut self,
+        node: Element,
+        name: String,
+        read: Box<dyn Fn() -> Option<text_value::Output>>,
+    ) -> Result<(), JsValue> {
+        self.bind_dom(move || apply_attr_value(&node, &name, read()))
     }
 
     pub fn class(
@@ -186,12 +254,17 @@ impl Scope {
         read: impl Fn() -> bool + 'static,
     ) -> Result<(), JsValue> {
         let node = target.resolve(self)?;
-        let name = name.to_owned();
-        self.bind_dom(move || {
-            node.class_list()
-                .toggle_with_force(&name, read())
-                .map(|_| ())
-        })
+        self.bind_class(node, name.to_owned(), Box::new(read))
+    }
+
+    #[inline(never)]
+    fn bind_class(
+        &mut self,
+        node: Element,
+        name: String,
+        read: Box<dyn Fn() -> bool>,
+    ) -> Result<(), JsValue> {
+        self.bind_dom(move || apply_class(&node, &name, read()))
     }
 
     /// Listen to a DOM event. All signal writes in one handler are batched.
@@ -201,8 +274,8 @@ impl Scope {
         event: &str,
         handler: impl FnMut(Event) + 'static,
     ) -> Result<(), JsValue> {
-        let target = ListenerTarget::Node(target.resolve(self)?.into());
-        self.listen(target, event, handler)
+        let target: EventTarget = target.resolve(self)?.into();
+        self.listen_node(target, event, Box::new(handler))
     }
 
     /// Hand the resolved element to `attach` once this scope is active, so the
@@ -226,22 +299,40 @@ impl Scope {
         event: &str,
         handler: impl FnMut(Event) + 'static,
     ) -> Result<(), JsValue> {
-        self.listen(
-            ListenerTarget::Bundle(Rc::clone(nodes), index),
-            event,
-            handler,
-        )
+        self.listen_bundle(Rc::clone(nodes), index, event, Box::new(handler))
     }
 
-    fn listen(
+    #[inline(never)]
+    fn listen_node(
         &mut self,
-        target: ListenerTarget,
+        target: EventTarget,
         event: &str,
-        handler: impl FnMut(Event) + 'static,
+        handler: Box<dyn FnMut(Event)>,
     ) -> Result<(), JsValue> {
         let owner = self.owner();
-        let listener = Listener::batched(target, event, move || owner.is_active(), handler)?;
-        self.listeners.push(listener);
+        let listener =
+            Listener::batched_node(target, event, Box::new(move || owner.is_active()), handler)?;
+        self.push_listener(listener);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn listen_bundle(
+        &mut self,
+        nodes: Rc<JsValue>,
+        index: u32,
+        event: &str,
+        handler: Box<dyn FnMut(Event)>,
+    ) -> Result<(), JsValue> {
+        let owner = self.owner();
+        let listener = Listener::batched_bundle(
+            nodes,
+            index,
+            event,
+            Box::new(move || owner.is_active()),
+            handler,
+        )?;
+        self.push_listener(listener);
         Ok(())
     }
 

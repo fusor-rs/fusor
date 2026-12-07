@@ -47,7 +47,7 @@ impl BlockingOverlay {
                 web_sys::console::error_1(&error);
             }
         });
-        region.effects.push(status);
+        region.push_effect(status);
         Ok(())
     }
 
@@ -112,7 +112,7 @@ impl BlockingOverlay {
                     captured.borrow_mut().user_moved = true;
                 }
             })?;
-            region.listeners.push(listener);
+            region.push_listener(listener);
         }
         Ok(())
     }

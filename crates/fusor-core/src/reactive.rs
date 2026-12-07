@@ -1,7 +1,9 @@
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
+    mem::ManuallyDrop,
     rc::{Rc, Weak},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 mod graph;
@@ -9,6 +11,8 @@ mod memo;
 pub mod versions;
 use graph::{Observer, ObserverKind, Source, track};
 pub use memo::{Memo, memo, memo_with_eq};
+
+static RENDER_VALUES_USED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static CURRENT: RefCell<Option<Weak<Observer>>> = const { RefCell::new(None) };
@@ -39,17 +43,22 @@ impl Drop for RenderGuard {
 }
 
 fn assert_not_computing() {
-    assert_eq!(
-        COMPUTING.with(Cell::get),
-        0,
+    assert!(
+        COMPUTING.with(Cell::get) == 0,
         "memo computations and equality functions must not write signals or create effects"
     );
 }
 
+type RenderValueStack<T> = Vec<(Rc<T>, versions::Versions)>;
+
 struct SignalInner<T> {
     value: RefCell<T>,
     source: Rc<Source>,
-    render_values: RefCell<Vec<(Rc<T>, versions::Versions)>>,
+    // `with_render_value` borrows `&Signal<T>` for its entire scope and its
+    // `Pop` guard pops and clears empty boxes before returning, so this slot
+    // is always `None` when `SignalInner` drops. Wrapping in `ManuallyDrop`
+    // avoids emitting `Versions`/`Vec`/`Box` drop glue for every `Signal<T>`.
+    render_values: ManuallyDrop<RefCell<Option<Box<RenderValueStack<T>>>>>,
 }
 
 /// Shared, single-threaded reactive state. Cloning shares the same value.
@@ -66,7 +75,7 @@ pub fn signal<T>(value: T) -> Signal<T> {
     Signal(Rc::new(SignalInner {
         value: RefCell::new(value),
         source: Rc::new(Source::new(None)),
-        render_values: RefCell::new(Vec::new()),
+        render_values: ManuallyDrop::new(RefCell::new(None)),
     }))
 }
 
@@ -74,10 +83,11 @@ impl<T> Signal<T> {
     /// Read without cloning the value, tracking this dependency.
     /// Do not write this signal while the read closure holds its borrow.
     pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
-        if let Some((value, inputs)) = self.render_value() {
-            versions::Versions::exclude(|| track(&self.0.source));
-            inputs.include();
-            return read(&value);
+        if RENDER_VALUES_USED.load(Ordering::Relaxed) && RENDERING.get() {
+            if let Some((value, inputs)) = self.render_value() {
+                track_render_override(&self.0.source, &inputs);
+                return read(&value);
+            }
         }
         track(&self.0.source);
         read(&self.0.value.borrow())
@@ -85,8 +95,10 @@ impl<T> Signal<T> {
 
     /// Read without subscribing the current effect.
     pub fn with_untracked<R>(&self, read: impl FnOnce(&T) -> R) -> R {
-        if let Some((value, _)) = self.render_value() {
-            return read(&value);
+        if RENDER_VALUES_USED.load(Ordering::Relaxed) && RENDERING.get() {
+            if let Some((value, _)) = self.render_value() {
+                return read(&value);
+            }
         }
         read(&self.0.value.borrow())
     }
@@ -110,11 +122,26 @@ impl<T> Signal<T> {
         struct Pop<'a, T>(&'a Signal<T>);
         impl<T> Drop for Pop<'_, T> {
             fn drop(&mut self) {
-                let value = self.0.0.render_values.borrow_mut().pop();
-                drop(value);
+                let (popped, empty_box) = {
+                    let mut slot = self.0.0.render_values.borrow_mut();
+                    let popped = slot.as_mut().and_then(|stack| stack.pop());
+                    let empty_box = if slot.as_ref().is_some_and(|stack| stack.is_empty()) {
+                        slot.take()
+                    } else {
+                        None
+                    };
+                    (popped, empty_box)
+                };
+                drop(popped);
+                drop(empty_box);
             }
         }
-        self.0.render_values.borrow_mut().push((value, inputs));
+        RENDER_VALUES_USED.store(true, Ordering::Relaxed);
+        self.0
+            .render_values
+            .borrow_mut()
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push((value, inputs));
         let _rendering = RenderGuard::replace(true);
         let _pop = Pop(self);
         render()
@@ -138,12 +165,22 @@ impl<T> Signal<T> {
         self.update(|current| std::mem::replace(current, value))
     }
 
+    #[cold]
+    #[inline(never)]
     fn render_value(&self) -> Option<(Rc<T>, versions::Versions)> {
-        RENDERING
-            .with(Cell::get)
-            .then(|| self.0.render_values.borrow().last().cloned())
-            .flatten()
+        self.0
+            .render_values
+            .borrow()
+            .as_deref()
+            .and_then(|stack| stack.last().cloned())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn track_render_override(source: &Rc<Source>, inputs: &versions::Versions) {
+    versions::Versions::exclude(|| track(source));
+    inputs.include();
 }
 
 impl<T: Clone> Signal<T> {
@@ -232,7 +269,7 @@ impl EffectInner {
 pub struct Effect(Rc<EffectInner>);
 
 impl Effect {
-    #[cfg(feature = "dom")]
+    #[cfg(feature = "islands")]
     pub(crate) fn initializer(&self) -> impl FnOnce() + 'static {
         let weak = Rc::downgrade(&self.0);
         move || {
@@ -250,6 +287,7 @@ impl Effect {
 }
 
 impl Drop for Effect {
+    #[inline(never)]
     fn drop(&mut self) {
         self.dispose();
     }
@@ -257,7 +295,7 @@ impl Drop for Effect {
 
 /// Run immediately, then rerun when any signal read by the callback changes.
 /// Effects are synchronous outside a batch; queued reruns are deduplicated.
-fn allocate_effect(callback: impl FnMut() + 'static) -> Effect {
+fn allocate_effect(callback: Box<dyn FnMut()>) -> Effect {
     assert_not_computing();
     Effect(Rc::new_cyclic(|weak| EffectInner {
         observer: Observer::new(ObserverKind::Effect(weak.clone())),
@@ -265,17 +303,18 @@ fn allocate_effect(callback: impl FnMut() + 'static) -> Effect {
         queued: Cell::new(false),
         last_flush: Cell::new(0),
         flush_runs: Cell::new(0),
-        callback: RefCell::new(Box::new(callback)),
+        callback: RefCell::new(callback),
         lifecycle: RefCell::new(Vec::new()),
     }))
 }
 
-#[cfg(feature = "dom")]
-pub(crate) fn prepared_effect(callback: impl FnMut() + 'static) -> Effect {
+#[cfg(feature = "islands")]
+pub(crate) fn prepared_effect_boxed(callback: Box<dyn FnMut()>) -> Effect {
     allocate_effect(callback)
 }
 
-pub fn effect(callback: impl FnMut() + 'static) -> Effect {
+#[inline(never)]
+pub(crate) fn effect_boxed(callback: Box<dyn FnMut()>) -> Effect {
     let subscription = allocate_effect(callback);
     // Initial effects still run immediately inside a batch. Their writes flush
     // after the initial callback returns, avoiding recursive RefCell borrows.
@@ -304,6 +343,10 @@ pub fn effect(callback: impl FnMut() + 'static) -> Effect {
     subscription
 }
 
+pub fn effect(callback: impl FnMut() + 'static) -> Effect {
+    effect_boxed(Box::new(callback))
+}
+
 fn notify(source: &Source) {
     source.advance();
     // Invalidate the entire reachable graph before executing any effects.
@@ -311,6 +354,7 @@ fn notify(source: &Source) {
     flush();
 }
 
+#[inline(never)]
 fn clear_queue() {
     #[cfg(feature = "javascript")]
     AFTER_FLUSH.with(|queue| queue.borrow_mut().clear());

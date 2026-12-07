@@ -1,11 +1,12 @@
 use super::{
-    COMPUTING, RENDERING, RenderGuard, TrackingGuard,
+    COMPUTING, RENDER_VALUES_USED, RENDERING, RenderGuard, TrackingGuard,
     graph::{Observer, ObserverKind, Source, track},
     untrack,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
     rc::{Rc, Weak},
+    sync::atomic::Ordering,
 };
 
 /// A shared lazy cache of a pure computation over tracked signals and memos.
@@ -37,15 +38,17 @@ pub fn memo_with_eq<T: 'static>(
     equal: impl Fn(&T, &T) -> bool + 'static,
 ) -> Memo<T> {
     Memo(Rc::<MemoInner<T>>::new_cyclic(|weak| MemoInner {
-        graph: OnceCell::new(),
+        core: MemoCore {
+            graph: OnceCell::new(),
+            observer_id: Observer::reserve_id(),
+            stale: Cell::new(true),
+            needs_compute: Cell::new(true),
+            running: Cell::new(false),
+        },
         weak_self: weak.clone(),
-        observer_id: Observer::reserve_id(),
         value: RefCell::new(None),
         compute: Box::new(compute),
         equal: Box::new(equal),
-        stale: Cell::new(true),
-        needs_compute: Cell::new(true),
-        running: Cell::new(false),
     }))
 }
 
@@ -56,21 +59,77 @@ struct MemoGraph {
     observer: Rc<Observer>,
 }
 
-struct MemoInner<T> {
+/// Non-generic memo lifecycle state shared across all `Memo<T>` types.
+struct MemoCore {
     graph: OnceCell<MemoGraph>,
-    weak_self: Weak<MemoInner<T>>,
     observer_id: u64,
-    value: RefCell<Option<T>>,
-    compute: Box<dyn Fn() -> T>,
-    equal: Box<Equal<T>>,
     stale: Cell<bool>,
     needs_compute: Cell<bool>,
     running: Cell<bool>,
 }
 
+impl MemoCore {
+    #[inline(never)]
+    fn graph(&self, weak: Weak<dyn MemoNode>) -> &MemoGraph {
+        // Publish the complete graph before user computation can recurse or panic.
+        self.graph.get_or_init(|| MemoGraph {
+            source: Rc::new(Source::new(Some(weak.clone()))),
+            observer: Observer::with_id(self.observer_id, ObserverKind::Memo(weak)),
+        })
+    }
+
+    #[inline(never)]
+    fn refresh(&self, weak: Weak<dyn MemoNode>, recompute: &mut dyn FnMut() -> bool) {
+        // Version validation must never publish a candidate into the cache.
+        let _committed = RenderGuard::replace(false);
+        assert!(
+            !self.running.get(),
+            "reactive cycle: a memo depends on itself"
+        );
+        if !self.stale.get() {
+            return;
+        }
+        self.running.set(true);
+        COMPUTING.with(|depth| depth.set(depth.get() + 1));
+        let _evaluation = EvaluationGuard(&self.running);
+        let graph = self.graph(weak);
+        if !self.needs_compute.get() && !untrack(|| graph.observer.changed()) {
+            self.stale.set(false);
+            return;
+        }
+        // Until publication succeeds, partial dependencies cannot validate the
+        // previous cache. In particular, retry after a caught native panic.
+        self.needs_compute.set(true);
+        let changed = {
+            let _run = graph.observer.begin();
+            let _tracking = TrackingGuard::replace(Some(Rc::downgrade(&graph.observer)));
+            recompute()
+        };
+        if changed {
+            graph.source.advance();
+        }
+        self.needs_compute.set(false);
+        self.stale.set(false);
+    }
+
+    fn invalidate(&self) -> &Source {
+        self.stale.set(true);
+        // Only an initialized graph's observer can propagate invalidation here.
+        &self.graph.get().expect("memo graph initialized").source
+    }
+}
+
+struct MemoInner<T> {
+    core: MemoCore,
+    weak_self: Weak<MemoInner<T>>,
+    value: RefCell<Option<T>>,
+    compute: Box<dyn Fn() -> T>,
+    equal: Box<Equal<T>>,
+}
+
 impl<T> Drop for MemoInner<T> {
     fn drop(&mut self) {
-        if let Some(graph) = self.graph.get() {
+        if let Some(graph) = self.core.graph.get() {
             graph.observer.unsubscribe();
         }
         // Releasing the last handle may happen inside another computation.
@@ -78,19 +137,6 @@ impl<T> Drop for MemoInner<T> {
         if let Some(value) = self.value.get_mut().take() {
             untrack(|| drop(value));
         }
-    }
-}
-
-impl<T: 'static> MemoInner<T> {
-    fn graph(&self) -> &MemoGraph {
-        // Publish the complete graph before user computation can recurse or panic.
-        self.graph.get_or_init(|| MemoGraph {
-            source: Rc::new(Source::new(Some(self.weak_self.clone()))),
-            observer: Observer::with_id(
-                self.observer_id,
-                ObserverKind::Memo(self.weak_self.clone()),
-            ),
-        })
     }
 }
 
@@ -110,53 +156,29 @@ impl Drop for EvaluationGuard<'_> {
 
 impl<T: 'static> MemoNode for MemoInner<T> {
     fn refresh(&self) {
-        // Version validation must never publish a candidate into the cache.
-        let _committed = RenderGuard::replace(false);
-        assert!(
-            !self.running.get(),
-            "reactive cycle: a memo depends on itself"
-        );
-        if !self.stale.get() {
-            return;
-        }
-        self.running.set(true);
-        COMPUTING.with(|depth| depth.set(depth.get() + 1));
-        let _evaluation = EvaluationGuard(&self.running);
-        let graph = self.graph();
-        if !self.needs_compute.get() && !untrack(|| graph.observer.changed()) {
-            self.stale.set(false);
-            return;
-        }
-        // Until publication succeeds, partial dependencies cannot validate the
-        // previous cache. In particular, retry after a caught native panic.
-        self.needs_compute.set(true);
-        let next = {
-            let _run = graph.observer.begin();
-            let _tracking = TrackingGuard::replace(Some(Rc::downgrade(&graph.observer)));
-            (self.compute)()
-        };
-        let equal = untrack(|| {
-            self.value
-                .borrow()
-                .as_ref()
-                .is_some_and(|old| (self.equal)(old, &next))
+        let weak: Weak<dyn MemoNode> = self.weak_self.clone();
+        self.core.refresh(weak, &mut || {
+            let next = (self.compute)();
+            let equal = untrack(|| {
+                self.value
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|old| (self.equal)(old, &next))
+            });
+            if equal {
+                untrack(|| drop(next));
+                false
+            } else {
+                let old = self.value.replace(Some(next));
+                // No reactive borrows are held while cached payloads are destroyed.
+                untrack(|| drop(old));
+                true
+            }
         });
-        if equal {
-            untrack(|| drop(next));
-        } else {
-            let old = self.value.replace(Some(next));
-            graph.source.advance();
-            // No reactive borrows are held while cached payloads are destroyed.
-            untrack(|| drop(old));
-        }
-        self.needs_compute.set(false);
-        self.stale.set(false);
     }
 
     fn invalidate(&self) -> &Source {
-        self.stale.set(true);
-        // Only an initialized graph's observer can propagate invalidation here.
-        &self.graph.get().expect("memo graph initialized").source
+        self.core.invalidate()
     }
 }
 
@@ -164,15 +186,24 @@ impl<T: 'static> Memo<T> {
     /// Borrow the current cached value and subscribe the consuming effect/memo.
     /// Do not change dependencies while this callback borrows the cache.
     pub fn with<R>(&self, read: impl FnOnce(&T) -> R) -> R {
-        if RENDERING.with(Cell::get) {
+        if RENDER_VALUES_USED.load(Ordering::Relaxed) && RENDERING.get() {
             return self.with_candidate(read);
         }
         self.0.refresh();
         // A successful refresh always initialized the graph before computation.
-        track(&self.0.graph.get().expect("memo graph initialized").source);
+        track(
+            &self
+                .0
+                .core
+                .graph
+                .get()
+                .expect("memo graph initialized")
+                .source,
+        );
         read(self.0.value.borrow().as_ref().expect("memo evaluated"))
     }
 
+    #[cold]
     fn with_candidate<R>(&self, read: impl FnOnce(&T) -> R) -> R {
         struct Candidate<T>(Option<T>);
         impl<T> Drop for Candidate<T> {
@@ -182,11 +213,11 @@ impl<T: 'static> Memo<T> {
         }
         let value = {
             assert!(
-                !self.0.running.replace(true),
+                !self.0.core.running.replace(true),
                 "reactive cycle: a memo depends on itself"
             );
             COMPUTING.with(|depth| depth.set(depth.get() + 1));
-            let _evaluation = EvaluationGuard(&self.0.running);
+            let _evaluation = EvaluationGuard(&self.0.core.running);
             // Keep the caller's tracking context: candidate inputs belong to
             // this evaluation, not to the memo's committed dependency graph.
             Candidate(Some((self.0.compute)()))

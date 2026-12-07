@@ -1,73 +1,34 @@
 //! Validate the serialized template once and resolve native DOM handles.
 
-use super::{JsValue, MountPoint, Scope, document, strings};
+use super::{JsValue, MountPoint, Scope, document};
 use crate::OwnerHandle;
 use crate::template::{
     self, ChildPolicy, ElementId, MountId, RootKind, TemplateDescriptor, TextId,
 };
-use std::{cell::Cell, collections::BTreeMap, rc::Rc};
+use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlInputElement, HtmlTemplateElement, Node, Text};
 
-mod cache;
 mod flat;
-mod scan;
 
-// Collect sparse IDs without shifting existing entries, then finalize before
-// lookup. Generated code can move handles out of the compact sorted storage.
-struct Nodes<K, V>(Vec<(K, Option<V>)>);
-impl<K: Ord, V> Nodes<K, V> {
+// Validated handles are unique by ID and moved out once by generated bindings.
+struct Nodes<V>(Vec<(usize, Option<V>)>);
+impl<V> Nodes<V> {
     fn new() -> Self {
         Self(Vec::new())
     }
-    fn insert(&mut self, id: K, value: V) {
+    fn insert(&mut self, id: usize, value: V) {
         self.0.push((id, Some(value)));
     }
-    fn finish(&mut self) {
-        // Most element descriptors are already ordered. Text descriptors can
-        // interleave anchored and direct slots, which arrive in separate groups.
-        if self.0.windows(2).all(|pair| pair[0].0 < pair[1].0) {
-            return;
-        }
-        // Stable sorting retains insertion order among equal IDs. Keep the
-        // first key and last value, as BTreeMap::insert did before compaction.
-        self.0.sort_by(|left, right| left.0.cmp(&right.0));
-        self.0.dedup_by(|next, previous| {
-            if next.0 == previous.0 {
-                previous.1 = next.1.take();
-                true
-            } else {
-                false
-            }
-        });
-    }
-    fn index(&self, id: &K) -> Option<usize> {
-        self.0.binary_search_by(|(key, _)| key.cmp(id)).ok()
-    }
-    fn get(&self, id: &K) -> Option<&V> {
-        self.index(id).and_then(|index| self.0[index].1.as_ref())
-    }
-    fn take(&mut self, id: &K) -> Option<V> {
-        self.index(id).and_then(|index| self.0[index].1.take())
-    }
-    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+    fn take(&mut self, id: usize) -> Option<V> {
         self.0
-            .iter()
-            .filter_map(|(id, value)| value.as_ref().map(|value| (id, value)))
+            .iter_mut()
+            .find(|(key, _)| *key == id)
+            .and_then(|(_, value)| value.take())
     }
 }
-type Handles = Nodes<ElementId, ElementHandle>;
-struct Slot {
-    id: TextId,
-    position: TextPosition,
-    existing: Option<Text>,
-}
-enum TextPosition {
-    Anchored { start: Node, end: Node },
-    Element(Element),
-}
-type Mounts = BTreeMap<MountId, MountPoint>;
-type Resolution = (Handles, Vec<Slot>, Mounts);
+type Handles = Nodes<ElementHandle>;
+type Mounts = Nodes<MountPoint>;
 type Mounted = (Scope, TemplateNodes);
 
 enum ElementHandle {
@@ -79,7 +40,7 @@ enum ElementHandle {
 pub struct TemplateNodes {
     binding_bundle: Option<Rc<JsValue>>,
     elements: Handles,
-    texts: Nodes<TextId, Text>,
+    texts: Nodes<Text>,
     mounts: Mounts,
 }
 
@@ -103,9 +64,9 @@ impl NestingGuard {
     pub fn enter() -> Result<Self, JsValue> {
         let depth = NESTING.get();
         if depth >= MAX_NESTING {
-            return Err(JsValue::from_str(&format!(
-                "fusor: component nesting exceeds {MAX_NESTING}; check for recursive component tags"
-            )));
+            return Err(JsValue::from_str(
+                "fusor: component nesting exceeds 128; check for recursive component tags",
+            ));
         }
         NESTING.set(depth + 1);
         Ok(Self(()))
@@ -118,8 +79,32 @@ impl Drop for NestingGuard {
     }
 }
 
-fn invalid(message: impl std::fmt::Display) -> JsValue {
-    JsValue::from_str(&format!("fusor: template mismatch: {message}"))
+#[cold]
+#[inline(never)]
+fn invalid(message: &str) -> JsValue {
+    let mut text = String::with_capacity(26 + message.len());
+    text.push_str("fusor: template mismatch: ");
+    text.push_str(message);
+    JsValue::from_str(&text)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_id(prefix: &str, id: usize) -> JsValue {
+    let mut text = String::with_capacity(prefix.len() + 24);
+    text.push_str(prefix);
+    template::push_usize(&mut text, id);
+    invalid(&text)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_id_suffix(prefix: &str, id: usize, suffix: &str) -> JsValue {
+    let mut text = String::with_capacity(prefix.len() + suffix.len() + 24);
+    text.push_str(prefix);
+    template::push_usize(&mut text, id);
+    text.push_str(suffix);
+    invalid(&text)
 }
 
 impl TemplateNodes {
@@ -143,30 +128,34 @@ impl TemplateNodes {
     }
 
     pub fn take_element(&mut self, id: ElementId) -> Result<Element, JsValue> {
-        match self.elements.take(&id) {
+        match self.elements.take(id.index()) {
             Some(ElementHandle::Element(element)) => Ok(element),
             Some(ElementHandle::Input(input)) => Ok(input.into()),
-            None => Err(invalid(format_args!("missing element {id}"))),
+            None => Err(invalid_id("missing element ", id.index())),
         }
     }
 
     pub fn take_input(&mut self, id: ElementId) -> Result<HtmlInputElement, JsValue> {
-        match self.elements.take(&id) {
+        match self.elements.take(id.index()) {
             Some(ElementHandle::Input(input)) => Ok(input),
-            _ => Err(invalid(format_args!("element {id} is not an HTML input"))),
+            _ => Err(invalid_id_suffix(
+                "element ",
+                id.index(),
+                " is not an HTML input",
+            )),
         }
     }
 
     pub fn take_text(&mut self, id: TextId) -> Result<Text, JsValue> {
         self.texts
-            .take(&id)
-            .ok_or_else(|| invalid(format_args!("missing text {id}")))
+            .take(id.index())
+            .ok_or_else(|| invalid_id("missing text ", id.index()))
     }
 
     pub fn take_mount_point(&mut self, id: MountId) -> Result<MountPoint, JsValue> {
         self.mounts
-            .remove(&id)
-            .ok_or_else(|| invalid(format_args!("missing component mount {id}")))
+            .take(id.index())
+            .ok_or_else(|| invalid_id("missing component mount ", id.index()))
     }
 }
 
@@ -213,33 +202,103 @@ fn parse_html(html: &str) -> Result<Option<Element>, JsValue> {
 }
 
 impl TemplateDescriptor {
+    /// Fast path for components with no dynamic elements, text slots, or mount points.
+    /// Enforces the exact same root identity, schema version, and unexpected-marker
+    /// checks without pulling in template scanning, caching, or node maps.
+    #[doc(hidden)]
+    #[inline]
+    pub fn prepare_static(
+        &self,
+        html: &'static str,
+        parent: Option<&OwnerHandle>,
+    ) -> Result<Scope, JsValue> {
+        #[cfg(feature = "islands")]
+        {
+            if super::delivery::enabled() {
+                return self
+                    .prepare_with_points(html, &[], parent)
+                    .map(|(scope, _)| scope);
+            }
+        }
+        #[cfg(not(feature = "islands"))]
+        let _ = html;
+        let owner = parent.map(crate::Owner::child).unwrap_or_default();
+        self.prepare_static_document(owner, parent)
+    }
+
+    #[inline(never)]
+    fn prepare_static_document(
+        &self,
+        owner: crate::Owner,
+        parent: Option<&OwnerHandle>,
+    ) -> Result<Scope, JsValue> {
+        let mut scope = {
+            #[cfg(feature = "islands")]
+            if let Some(root) = super::hydration::take_root()? {
+                flat::hydrate_static(self, &root)?;
+                let mut scope = Scope::with_owner(root, owner);
+                scope.hydrating = true;
+                scope
+            } else {
+                Scope::with_owner(flat::mount_static(self)?, owner)
+            }
+            #[cfg(not(feature = "islands"))]
+            {
+                Scope::with_owner(flat::mount_static(self)?, owner)
+            }
+        };
+        scope.finish_owner_preparation(parent);
+        Ok(scope)
+    }
+
     /// Compiler entry point: retain the final prepared owner and readiness token.
     /// Integration setup still follows successful native descriptor validation.
     #[doc(hidden)]
+    #[inline]
     pub fn prepare_with_points(
         &self,
         html: &'static str,
         mounts: &'static [MountId],
         parent: Option<&OwnerHandle>,
     ) -> Result<Mounted, JsValue> {
-        let mounted = self.mount_root(html, mounts, MountMode::Prepared(parent), false);
+        #[cfg(feature = "islands")]
+        let mounted = if super::delivery::enabled() {
+            self.mount_embedded_root(html, mounts, MountMode::Prepared(parent))
+        } else {
+            self.mount_document_typed(mounts, MountMode::Prepared(parent))
+        };
+        #[cfg(not(feature = "islands"))]
+        let mounted = {
+            let _ = html;
+            self.mount_document_typed(mounts, MountMode::Prepared(parent))
+        };
         finish_preparation(mounted, parent)
     }
 
     /// Generated ordinary flat bindings retain the validated native bundle.
     /// Coherent preparation keeps the existing typed patch targets.
     #[doc(hidden)]
+    #[inline]
     pub fn prepare_with_binding_bundle(
         &self,
         html: &'static str,
         parent: Option<&OwnerHandle>,
     ) -> Result<Mounted, JsValue> {
-        let mode = if super::coherent::parent_is_coherent(parent) {
-            MountMode::Prepared(parent)
+        if super::coherent::parent_is_coherent(parent) {
+            return self.prepare_with_points(html, &[], parent);
+        }
+        #[cfg(feature = "islands")]
+        let mounted = if super::delivery::enabled() {
+            self.mount_embedded_root(html, &[], MountMode::Bundled(parent))
         } else {
-            MountMode::Bundled(parent)
+            self.mount_document_bundled(MountMode::Bundled(parent))
         };
-        finish_preparation(self.mount_root(html, &[], mode, false), parent)
+        #[cfg(not(feature = "islands"))]
+        let mounted = {
+            let _ = html;
+            self.mount_document_bundled(MountMode::Bundled(parent))
+        };
+        finish_preparation(mounted, parent)
     }
 
     /// Compiler entry point for a template library without its own browser document.
@@ -257,7 +316,7 @@ impl TemplateDescriptor {
         } else {
             MountMode::Prepared(parent)
         };
-        finish_preparation(self.mount_root(html, mounts, mode, true), parent)
+        finish_preparation(self.mount_embedded_root(html, mounts, mode), parent)
     }
 
     /// Resolve a wrapper-free child group, adopting an existing native range
@@ -274,55 +333,83 @@ impl TemplateDescriptor {
     }
 
     pub fn mount(&self) -> Result<Mounted, JsValue> {
-        self.mount_document_root(&[], MountMode::Active)
+        self.mount_document_typed(&[], MountMode::Active)
     }
 
-    fn mount_root(
+    fn mount_document_typed(
+        &self,
+        mounts: &'static [MountId],
+        mode: MountMode<'_>,
+    ) -> Result<Mounted, JsValue> {
+        if let Some(root) = super::hydration::take_root()? {
+            return self.hydrate_typed(root, mounts, mode);
+        }
+        let scope = self.find_document_root(mode)?;
+        self.resolve_typed(scope, mounts)
+    }
+
+    fn mount_document_bundled(&self, mode: MountMode<'_>) -> Result<Mounted, JsValue> {
+        if let Some(root) = super::hydration::take_root()? {
+            if self.is_flat() {
+                let binding_bundle = flat::hydrate_root(self, &root)?;
+                let mut scope = mode.scope(root);
+                scope.hydrating = true;
+                return Ok((scope, TemplateNodes::bundle(binding_bundle)));
+            }
+            return self.hydrate_typed(root, &[], mode);
+        }
+        if self.kind == RootKind::Template && self.is_flat() {
+            let (root, binding_bundle) = flat::mount_document_template(self)?;
+            return Ok((mode.scope(root), TemplateNodes::bundle(binding_bundle)));
+        }
+        let scope = self.find_document_root(mode)?;
+        self.resolve_bundled(scope)
+    }
+
+    fn mount_embedded_root(
         &self,
         html: &'static str,
         mounts: &'static [MountId],
         mode: MountMode<'_>,
-        embedded: bool,
     ) -> Result<Mounted, JsValue> {
-        {
-            if let Some(root) = super::hydration::take_root()? {
-                if mode.bundled() && mounts.is_empty() && self.is_flat() {
-                    // The same identity checks and resolution as below, in one
-                    // native call.
-                    let binding_bundle = flat::hydrate_root(self, &root)?;
-                    let mut scope = mode.scope(root);
-                    scope.hydrating = true;
-                    return Ok((scope, TemplateNodes::bundle(binding_bundle)));
-                }
-                let metadata = strings::descriptor(self.component, self.version);
-                if !metadata.version_matches(&root) || !metadata.component_matches(&root) {
-                    return Err(invalid(
-                        "server root identity differs from the browser template",
-                    ));
-                }
+        if let Some(root) = super::hydration::take_root()? {
+            if mode.bundled() && mounts.is_empty() && self.is_flat() {
+                let binding_bundle = flat::hydrate_root(self, &root)?;
                 let mut scope = mode.scope(root);
                 scope.hydrating = true;
-                return self.resolve(scope, mounts, mode.bundled());
+                return Ok((scope, TemplateNodes::bundle(binding_bundle)));
             }
+            return self.hydrate_typed(root, mounts, mode);
         }
-        #[cfg(feature = "islands")]
-        let embedded = embedded || super::delivery::enabled();
-        if embedded {
-            let root = parse_html(html)?.ok_or_else(|| invalid("empty embedded template"))?;
-            let scope = match self.kind {
-                RootKind::Template => mode.clone_template(
-                    &root
-                        .dyn_into::<HtmlTemplateElement>()
-                        .map_err(|_| invalid("expected embedded HTML template"))?,
-                )?,
-                RootKind::Existing => mode.scope(root),
-                RootKind::Fragment => {
-                    return Err(invalid("fragment templates require range mounting"));
-                }
-            };
-            return self.resolve(scope, mounts, mode.bundled());
+        let root = parse_html(html)?.ok_or_else(|| invalid("empty embedded template"))?;
+        let scope = match self.kind {
+            RootKind::Template => mode.clone_template(
+                &root
+                    .dyn_into::<HtmlTemplateElement>()
+                    .map_err(|_| invalid("expected embedded HTML template"))?,
+            )?,
+            RootKind::Existing => mode.scope(root),
+            RootKind::Fragment => {
+                return Err(invalid("fragment templates require range mounting"));
+            }
+        };
+        if mode.bundled() && mounts.is_empty() && self.is_flat() {
+            self.resolve_bundled(scope)
+        } else {
+            self.resolve_typed(scope, mounts)
         }
-        self.mount_document_root(mounts, mode)
+    }
+
+    fn hydrate_typed(
+        &self,
+        root: Element,
+        mounts: &'static [MountId],
+        mode: MountMode<'_>,
+    ) -> Result<Mounted, JsValue> {
+        flat::check_server_identity(self, &root)?;
+        let mut scope = mode.scope(root);
+        scope.hydrating = true;
+        self.resolve_typed(scope, mounts)
     }
 
     fn mount_fragment(
@@ -337,17 +424,20 @@ impl TemplateDescriptor {
         } else {
             template::FRAGMENT_START.to_owned()
         };
+        let mut end_marker = String::with_capacity(marker.len() + 1);
+        end_marker.push('/');
+        end_marker.push_str(&marker);
         if let Some(fragment) = super::hydration::take_range()? {
             if fragment.start.node_value().as_deref() != Some(&marker)
-                || fragment.end.node_value().as_deref() != Some(&format!("/{marker}"))
+                || fragment.end.node_value().as_deref() != Some(&end_marker)
             {
                 return Err(invalid("server fragment identity/shape mismatch"));
             }
             fragment.validate()?;
             let mut scope = mode.scope(document.create_element("div")?);
-            scope.fragment = Some(fragment);
+            scope.set_fragment(fragment);
             scope.hydrating = true;
-            return self.resolve(scope, mounts, mode.bundled());
+            return self.resolve_typed(scope, mounts);
         }
         let template = parse_html(html)?
             .ok_or_else(|| invalid("missing children template"))?
@@ -355,198 +445,58 @@ impl TemplateDescriptor {
             .map_err(|_| invalid("expected a children template"))?;
         let root = document.create_element("div")?;
         root.append_child(&template.content().clone_node_with_deep(true)?)?;
-        let (mut scope, nodes) = self.resolve(mode.scope(root), mounts, mode.bundled())?;
+        let (mut scope, nodes) = self.resolve_typed(mode.scope(root), mounts)?;
         let start: Node = document.create_comment(&marker).into();
-        let end: Node = document.create_comment(&format!("/{marker}")).into();
+        let end: Node = document.create_comment(&end_marker).into();
         scope
             .root
             .insert_before(&start, scope.root.first_child().as_ref())?;
         scope.root.append_child(&end)?;
-        scope.fragment = Some(MountPoint { start, end });
+        scope.set_fragment(MountPoint { start, end });
         Ok((scope, nodes))
     }
 
     /// No managed child regions or form controls: a native bundle binds it.
     fn is_flat(&self) -> bool {
-        let form = |tag| matches!(tag, "input" | "textarea" | "select");
-        self.elements
-            .iter()
-            .all(|element| element.children == ChildPolicy::Static && !form(element.tag))
-            && self.text_elements.iter().all(|element| !form(element.tag))
+        for element in self.elements {
+            if element.children != ChildPolicy::Static || is_form_tag(element.tag) {
+                return false;
+            }
+        }
+        for element in self.text_elements {
+            if is_form_tag(element.tag) {
+                return false;
+            }
+        }
+        true
     }
 
-    /// Mount the single document root marked with this component's identity.
-    fn mount_document_root(
-        &self,
-        mounts: &'static [MountId],
-        mode: MountMode<'_>,
-    ) -> Result<Mounted, JsValue> {
-        if mode.bundled() && mounts.is_empty() && self.kind == RootKind::Template && self.is_flat()
-        {
-            // The same lookup, checks and resolution as below, in one native call.
-            let (root, binding_bundle) = flat::mount_document_template(self)?;
-            return Ok((mode.scope(root), TemplateNodes::bundle(binding_bundle)));
-        }
-        let document = document()?;
-        let metadata = strings::descriptor(self.component, self.version);
-        let roots = metadata.roots(&document)?;
-        if roots.length() != 1 {
-            return Err(invalid(format_args!(
-                "component {} requires exactly one root, found {}",
-                self.component,
-                roots.length()
-            )));
-        }
-        let root: Element = roots.item(0).expect("one root").dyn_into()?;
-        if !metadata.version_matches(&root) {
-            return Err(invalid(
-                "HTML schema version differs from Wasm; rebuild the application",
-            ));
-        }
-        let scope = match self.kind {
-            RootKind::Existing => {
-                if root.is_instance_of::<HtmlTemplateElement>() {
-                    return Err(invalid("expected an existing element, found a template"));
-                }
-                mode.scope(root)
-            }
-            RootKind::Template => {
-                let template = root
-                    .dyn_into::<HtmlTemplateElement>()
-                    .map_err(|_| invalid("expected an HTML template"))?;
-                mode.clone_template(&template)?
-            }
-            RootKind::Fragment => return Err(invalid("fragment templates require range mounting")),
-        };
-        self.resolve(scope, mounts, mode.bundled())
+    fn find_document_root(&self, mode: MountMode<'_>) -> Result<Scope, JsValue> {
+        Ok(mode.scope(flat::find_document_root(self)?))
     }
 
-    fn resolve(
+    fn resolve_bundled(&self, scope: Scope) -> Result<Mounted, JsValue> {
+        if !self.is_flat() {
+            return self.resolve_typed(scope, &[]);
+        }
+        let cached = self.kind == RootKind::Template && !scope.is_hydrating();
+        let binding_bundle = flat::resolve_bundle(self, &scope.root, cached)?;
+        Ok((scope, TemplateNodes::bundle(binding_bundle)))
+    }
+
+    fn resolve_typed(
         &self,
         scope: Scope,
         expected_mounts: &'static [MountId],
-        bundled: bool,
     ) -> Result<Mounted, JsValue> {
-        if self.version != template::VERSION {
-            return Err(invalid(
-                "unsupported descriptor version; rebuild the application",
-            ));
-        }
-        let cached = self.kind == RootKind::Template && !scope.hydrating;
-        if bundled && expected_mounts.is_empty() && scope.fragment.is_none() && self.is_flat() {
-            let binding_bundle = flat::resolve_bundle(self, &scope.root, cached)?;
-            strings::descriptor(self.component, self.version).mark_instance(&scope.root)?;
-            return Ok((scope, TemplateNodes::bundle(binding_bundle)));
-        }
-        #[cfg(feature = "islands")]
-        if scope.hydrating
-            && expected_mounts.is_empty()
-            && scope.fragment.is_none()
-            && self
-                .elements
-                .iter()
-                .all(|element| element.children == ChildPolicy::Static)
-        {
-            let (handles, slots, mounts) = flat::resolve(self, &scope.root)?;
-            return self.finish_resolution(scope, handles, slots, mounts);
-        }
-        if cached {
-            if let Some((handles, slots, mounts)) =
-                cache::resolve(self, expected_mounts, &scope.root)?
-            {
-                return self.finish_resolution(scope, handles, slots, mounts);
-            }
-        }
-        let resolution = scan::resolve(self, expected_mounts, &scope)?;
-        if cached {
-            // Cache construction is optional; inability to retain an inert
-            // certificate must not make a correctly validated mount fail.
-            let _ = cache::remember(self, expected_mounts, &scope.root, &resolution);
-        }
-        let (handles, slots, mounts) = resolution;
-        self.finish_resolution(scope, handles, slots, mounts)
-    }
-
-    fn finish_resolution(
-        &self,
-        scope: Scope,
-        handles: Handles,
-        slots: Vec<Slot>,
-        mounts: Mounts,
-    ) -> Result<Mounted, JsValue> {
-        let document = document()?;
-        let mut texts = Nodes::new();
-        for Slot {
-            id,
-            position,
-            existing,
-        } in slots
-        {
-            let text = match existing {
-                Some(text) => text,
-                None => {
-                    let text = document.create_text_node("");
-                    match position {
-                        TextPosition::Anchored { start, end } => {
-                            start
-                                .parent_node()
-                                .ok_or_else(|| invalid("detached text anchor"))?
-                                .insert_before(&text, Some(&end))?;
-                        }
-                        TextPosition::Element(element) => {
-                            element.append_child(&text)?;
-                        }
-                    }
-                    text
-                }
-            };
-            texts.insert(id, text);
-        }
-        texts.finish();
-        strings::descriptor(self.component, self.version).mark_instance(&scope.root)?;
-        Ok((
-            scope,
-            TemplateNodes {
-                binding_bundle: None,
-                elements: handles,
-                texts,
-                mounts,
-            },
-        ))
+        let cached =
+            self.kind == RootKind::Template && !scope.is_hydrating() && scope.fragment().is_none();
+        let nodes = flat::resolve_typed(self, expected_mounts, &scope, cached)?;
+        Ok((scope, nodes))
     }
 }
 
-fn text_slot(id: TextId, start: &Node, end: &Node) -> Result<Option<Text>, JsValue> {
-    let next = start
-        .next_sibling()
-        .ok_or_else(|| invalid(format_args!("unpaired text slot {id}")))?;
-    if next.is_same_node(Some(end)) {
-        return Ok(None);
-    }
-    if !next
-        .next_sibling()
-        .is_some_and(|node| node.is_same_node(Some(end)))
-    {
-        return Err(invalid(format_args!("unexpected nodes in text slot {id}")));
-    }
-    next.dyn_into::<Text>()
-        .map(Some)
-        .map_err(|_| invalid(format_args!("expected a text node in slot {id}")))
-}
-
-/// The compiler proves this host has no static or managed child content.
-/// Validate before insertion so a malformed later slot cannot partially bind it.
-fn element_text(id: TextId, element: &Element) -> Result<Option<Text>, JsValue> {
-    let Some(child) = element.first_child() else {
-        return Ok(None);
-    };
-    if child.next_sibling().is_some() {
-        return Err(invalid(format_args!(
-            "unexpected nodes in text element {id}"
-        )));
-    }
-    child
-        .dyn_into::<Text>()
-        .map(Some)
-        .map_err(|_| invalid(format_args!("expected a text node in text element {id}")))
+#[inline(never)]
+fn is_form_tag(tag: &str) -> bool {
+    matches!(tag, "input" | "textarea" | "select")
 }

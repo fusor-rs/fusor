@@ -1,10 +1,9 @@
 //! Reuse JS string arguments for native DOM calls, without interning dynamic
 //! application values or adding a cache lookup to every Wasm string conversion.
 use super::HandlerId;
-use crate::template::{self, ComponentId};
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
-use wasm_bindgen::{JsCast, prelude::*};
-use web_sys::{Document, Element, EventTarget, NodeList};
+use std::{cell::RefCell, rc::Rc};
+use wasm_bindgen::prelude::*;
+use web_sys::{Document, Element, EventTarget};
 
 // Compare against the live DOM in JavaScript. Returning its old string to Rust
 // only to compare it allocates and transcodes a value that no caller needs.
@@ -62,50 +61,27 @@ extern "C" {
         slot: u32,
         generation: u32,
     ) -> bool;
-}
-
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(extends = Element, js_name = Element)]
-    type StringElement;
-    #[wasm_bindgen(method, structural, js_name = getAttribute)]
-    fn attribute(this: &StringElement, name: &JsValue) -> Option<String>;
-    #[wasm_bindgen(method, structural, js_name = getAttribute)]
-    fn attribute_value(this: &StringElement, name: &JsValue) -> JsValue;
-    #[wasm_bindgen(method, structural, catch, js_name = setAttribute)]
-    fn set_attribute_value(
-        this: &StringElement,
-        name: &JsValue,
-        value: &JsValue,
-    ) -> Result<(), JsValue>;
-
-    #[wasm_bindgen(extends = Document, js_name = Document)]
-    type StringDocument;
-    #[wasm_bindgen(method, structural, catch, js_name = querySelectorAll)]
-    fn query(this: &StringDocument, selector: &JsValue) -> Result<NodeList, JsValue>;
-
+    #[wasm_bindgen(js_name = browserDocument)]
+    pub(super) fn browser_document() -> Option<Document>;
+    #[wasm_bindgen(js_name = captureFocus)]
+    pub(super) fn capture_focus(container: &Element) -> JsValue;
+    #[wasm_bindgen(js_name = restoreFocusOk)]
+    fn restore_focus_ok(container: &Element, saved: &JsValue) -> bool;
 }
 
 /// Framework names, in `NAMES` order.
 #[derive(Clone, Copy)]
 pub(super) enum Name {
-    Component,
-    Version,
-    Element,
     Key,
     Click,
     Input,
     Change,
-    Instance,
 }
 
 thread_local! {
     // These names are framework syntax. The cache cannot grow with input data.
-    static NAMES: [JsValue; 8] = [
-        template::COMPONENT_ATTRIBUTE,
-        template::VERSION_ATTRIBUTE,
-        template::ELEMENT_ATTRIBUTE,
-        "data-fusor-key", "click", "input", "change", template::INSTANCE_ATTRIBUTE,
+    static NAMES: [JsValue; 4] = [
+        "data-fusor-key", "click", "input", "change",
     ].map(JsValue::from_str);
 }
 
@@ -113,12 +89,8 @@ fn with_name<R>(name: Name, call: impl FnOnce(&JsValue) -> R) -> R {
     NAMES.with(|names| call(&names[name as usize]))
 }
 
-fn string_element(element: &Element) -> &StringElement {
-    element.unchecked_ref()
-}
-
-/// The first `count` element children of `container`, checked against the
-/// newline-separated key encodings; `complete` also rejects any further row.
+/// The first `count` rows of `container`, checked against the length-prefixed
+/// key encodings; `complete` also rejects any further row.
 pub(super) fn server_rows(
     container: &Element,
     encoded: &str,
@@ -128,10 +100,6 @@ pub(super) fn server_rows(
     with_name(Name::Key, |name| {
         server_rows_native(container, name, encoded, count, complete)
     })
-}
-
-pub(super) fn attribute(element: &Element, name: Name) -> Option<String> {
-    with_name(name, |name| string_element(element).attribute(name))
 }
 
 pub(super) enum EventName {
@@ -212,79 +180,19 @@ pub(super) fn insert_before(
     status(insert_before_ok(parent, node, anchor))
 }
 
+pub(super) fn restore_focus(container: &Element, saved: &JsValue) -> Result<(), JsValue> {
+    status(restore_focus_ok(container, saved))
+}
+
 pub(super) fn remove(target: &EventTarget, name: &EventName, slot: u32) -> Result<(), JsValue> {
     name.with(|name| status(unlisten_ok(target, name, slot)))
-}
-
-/// Bounded immutable metadata only; no DOM roots, scopes or application values.
-pub(super) struct DescriptorStrings {
-    component: ComponentId,
-    version: u32,
-    selector: JsValue,
-    schema: JsValue,
-    identity: JsValue,
-}
-
-thread_local! {
-    static DESCRIPTORS: RefCell<VecDeque<Rc<DescriptorStrings>>> = const { RefCell::new(VecDeque::new()) };
-}
-
-pub(super) fn descriptor(component: ComponentId, version: u32) -> Rc<DescriptorStrings> {
-    super::cached(
-        &DESCRIPTORS,
-        32,
-        |entry| entry.component == component && entry.version == version,
-        || {
-            Rc::new(DescriptorStrings {
-                component,
-                version,
-                selector: JsValue::from_str(&format!(
-                    "[{}=\"{component}\"]",
-                    template::COMPONENT_ATTRIBUTE
-                )),
-                schema: JsValue::from_str(&version.to_string()),
-                identity: JsValue::from_str(&component.to_string()),
-            })
-        },
-    )
-}
-
-impl DescriptorStrings {
-    /// Root selector, schema version and component identity, as native strings.
-    pub(super) fn native(&self) -> (&JsValue, &JsValue, &JsValue) {
-        (&self.selector, &self.schema, &self.identity)
-    }
-
-    pub(super) fn roots(&self, document: &Document) -> Result<NodeList, JsValue> {
-        document
-            .unchecked_ref::<StringDocument>()
-            .query(&self.selector)
-    }
-
-    pub(super) fn version_matches(&self, element: &Element) -> bool {
-        with_name(Name::Version, |name| {
-            string_element(element).attribute_value(name) == self.schema
-        })
-    }
-
-    pub(super) fn component_matches(&self, element: &Element) -> bool {
-        with_name(Name::Component, |name| {
-            string_element(element).attribute_value(name) == self.identity
-        })
-    }
-
-    pub(super) fn mark_instance(&self, element: &Element) -> Result<(), JsValue> {
-        with_name(Name::Instance, |name| {
-            string_element(element).set_attribute_value(name, &self.identity)
-        })
-    }
 }
 
 // Generated attribute names are static program metadata, never application
 // values. Bound the shared registry; effects retain their immutable name if an
 // entry is evicted.
 thread_local! {
-    static STATIC_ATTRIBUTES: RefCell<VecDeque<(&'static str, Rc<JsValue>)>> = const { RefCell::new(VecDeque::new()) };
+    static STATIC_ATTRIBUTES: RefCell<Vec<(&'static str, Rc<JsValue>)>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn static_attribute(name: &'static str) -> Rc<JsValue> {

@@ -41,14 +41,28 @@ fn forwarding_row(component: &Component, ctx: Ctx) -> Option<TokenStream> {
     };
     let local_clones = clone_locals(&component.async_locals);
     let construct = codegen::construct_inputs(Span::call_site(), ty, inputs, ctx);
-    let supplied = children_factory(children, ctx);
+    let empty_children = children
+        .iter()
+        .all(|child| ctx.components[child.body].empty);
+    let mount = if empty_children {
+        quote! {
+            ::fusor::dom::Children::without(|| <#ty as ::fusor::dom::Component>::prepare(__fusor_parent, move |owner| {
+                #construct
+            }))
+        }
+    } else {
+        let supplied = children_factory(children, ctx);
+        quote! {
+            let __fusor_supplied = #supplied;
+            __fusor_supplied.with(|| <#ty as ::fusor::dom::Component>::prepare(__fusor_parent, move |owner| {
+                #construct
+            }))
+        }
+    };
     Some(quote! {{
         #local_clones
         #[allow(unused_variables, reason = "template scope bindings may be unused")] let state = ::std::rc::Rc::new(state);
-        let __fusor_supplied = #supplied;
-        __fusor_supplied.with(|| <#ty as ::fusor::dom::Component>::prepare(__fusor_parent, move |owner| {
-            #construct
-        }))
+        #mount
     }})
 }
 
@@ -75,16 +89,38 @@ fn prepare(component: &Component, html: &TokenStream, ctx: Ctx) -> TokenStream {
     } else {
         format_ident!("prepare_with_points")
     };
-    let mount = if ctx.embedded_templates && !component.fragment() {
-        let bundled = bundle.is_some();
-        quote! { __FUSOR_TEMPLATE.prepare_embedded({ #template_html }, __FUSOR_MOUNTS, parent, #bundled)? }
-    } else if bundle.is_some() {
-        quote! { __FUSOR_TEMPLATE.prepare_with_binding_bundle({ #template_html }, parent)? }
+    let static_mount = !ctx.allow_coherent
+        && !ctx.embedded_templates
+        && !component.fragment()
+        && component.elements.is_empty()
+        && component.texts.is_empty()
+        && component.text_elements.is_empty()
+        && component.bindings.is_empty();
+    let mount = if static_mount {
+        quote! {
+            let mut __fusor_scope = __FUSOR_TEMPLATE.prepare_static({ #template_html }, parent)?;
+        }
     } else {
-        quote! { __FUSOR_TEMPLATE.#mount_method({ #template_html }, __FUSOR_MOUNTS, parent)? }
+        let call = if ctx.embedded_templates && !component.fragment() {
+            let bundled = bundle.is_some();
+            quote! { __FUSOR_TEMPLATE.prepare_embedded({ #template_html }, __FUSOR_MOUNTS, parent, #bundled)? }
+        } else if bundle.is_some() {
+            quote! { __FUSOR_TEMPLATE.prepare_with_binding_bundle({ #template_html }, parent)? }
+        } else {
+            quote! { __FUSOR_TEMPLATE.#mount_method({ #template_html }, __FUSOR_MOUNTS, parent)? }
+        };
+        quote! { let (mut __fusor_scope, mut __fusor_nodes) = #call; }
     };
     let install = bindings::install(component, typed_handles, bundle, ctx);
-    let incoming = incoming_children(component, ctx);
+    let incoming = if component.capture().is_none() && !component.inline() && !ctx.has_children {
+        if component.app().is_some() {
+            TokenStream::new()
+        } else {
+            quote! { ::fusor::dom::Children::discard(); }
+        }
+    } else {
+        incoming_children(component, ctx)
+    };
     let capture_ready = ctx.clone_ready();
     let javascript_inputs = component.javascript.as_ref().map(|_| {
         quote! {
@@ -98,14 +134,19 @@ fn prepare(component: &Component, html: &TokenStream, ctx: Ctx) -> TokenStream {
         let id = &module.id;
         quote! { ::fusor::js::mount(&mut __fusor_scope, #id, __fusor_js_inputs)?; }
     });
+    let construct = if ctx.allow_coherent {
+        quote! { ::fusor::render::construct(&mut __fusor_scope, make)? }
+    } else {
+        quote! { ::fusor::dom::construct_direct(&mut __fusor_scope, make)? }
+    };
     quote! {
                 #local_clones
                 #capture_ready
                 #incoming
                 let __fusor_nesting = ::fusor::dom::NestingGuard::enter()?;
                 #declarations
-                let (mut __fusor_scope, mut __fusor_nodes) = #mount;
-                #[allow(unused_variables, reason = "template scope bindings may be unused")] let state = ::fusor::render::construct(&mut __fusor_scope, make)?;
+                #mount
+                #[allow(unused_variables, reason = "template scope bindings may be unused")] let state = #construct;
                 #expose_capture
                 #javascript_inputs
                 #install

@@ -1,7 +1,21 @@
 //! Optimistic render validation. Values remain in their ordinary signals;
 //! only source identities and versions are retained, never historical values.
 use super::{CURRENT, graph::Source};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+struct CollectorHooks {
+    record: fn(&Rc<Source>),
+    include: fn(&Versions),
+}
+
+const HOOKS: CollectorHooks = CollectorHooks {
+    record: record_active,
+    include: include_active,
+};
 
 #[derive(Clone, Default)]
 /// A set of reactive source identities and their observed versions. Capturing
@@ -13,7 +27,10 @@ struct Collector {
     versions: Versions,
 }
 
+static VERSIONS_USED: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
+    static ACTIVE_HOOKS: Cell<Option<&'static CollectorHooks>> = const { Cell::new(None) };
     static COLLECTORS: RefCell<Vec<Collector>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -21,7 +38,16 @@ fn observer() -> Option<usize> {
     CURRENT.with(|current| current.borrow().as_ref().map(|weak| weak.as_ptr() as usize))
 }
 
+#[inline]
 pub(super) fn record(source: &Rc<Source>) {
+    if VERSIONS_USED.load(Ordering::Relaxed) {
+        if let Some(hooks) = ACTIVE_HOOKS.get() {
+            (hooks.record)(source);
+        }
+    }
+}
+
+fn record_active(source: &Rc<Source>) {
     let current = observer();
     COLLECTORS.with(|collectors| {
         for collector in collectors.borrow_mut().iter_mut() {
@@ -43,6 +69,28 @@ pub(super) fn record(source: &Rc<Source>) {
     });
 }
 
+fn include_active(versions: &Versions) {
+    let current = observer();
+    COLLECTORS.with(|collectors| {
+        for collector in collectors
+            .borrow_mut()
+            .iter_mut()
+            .filter(|collector| collector.observer == current)
+        {
+            for (source, version) in &versions.0 {
+                if !collector
+                    .versions
+                    .0
+                    .iter()
+                    .any(|(s, _)| Rc::ptr_eq(s, source))
+                {
+                    collector.versions.0.push((source.clone(), *version));
+                }
+            }
+        }
+    });
+}
+
 struct Pop;
 impl Drop for Pop {
     fn drop(&mut self) {
@@ -53,30 +101,19 @@ impl Drop for Pop {
 }
 
 impl Versions {
+    #[inline]
     pub(crate) fn include(&self) {
-        let current = observer();
-        COLLECTORS.with(|collectors| {
-            for collector in collectors
-                .borrow_mut()
-                .iter_mut()
-                .filter(|collector| collector.observer == current)
-            {
-                for (source, version) in &self.0 {
-                    if !collector
-                        .versions
-                        .0
-                        .iter()
-                        .any(|(s, _)| Rc::ptr_eq(s, source))
-                    {
-                        collector.versions.0.push((source.clone(), *version));
-                    }
-                }
+        if VERSIONS_USED.load(Ordering::Relaxed) {
+            if let Some(hooks) = ACTIVE_HOOKS.get() {
+                (hooks.include)(self);
             }
-        });
+        }
     }
     /// Capture tracked sources read by this callback. Ordinary tracking remains
     /// enabled; nested collectors restore correctly even during unwinding.
     pub fn capture<R>(read: impl FnOnce() -> R) -> (R, Self) {
+        VERSIONS_USED.store(true, Ordering::Relaxed);
+        ACTIVE_HOOKS.set(Some(&HOOKS));
         COLLECTORS.with(|stack| {
             stack.borrow_mut().push(Collector {
                 observer: observer(),

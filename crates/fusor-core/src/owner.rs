@@ -2,9 +2,15 @@
 use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    mem::ManuallyDrop,
     rc::{Rc, Weak},
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+static CHILDREN_USED: AtomicBool = AtomicBool::new(false);
+static ACTIVATE_USED: AtomicBool = AtomicBool::new(false);
+static CLEANUP_USED: AtomicBool = AtomicBool::new(false);
+static CONTEXTS_USED: AtomicBool = AtomicBool::new(false);
 
 type Callback = Box<dyn FnOnce()>;
 
@@ -13,6 +19,14 @@ enum Status {
     Prepared,
     Active,
     Disposed,
+}
+
+#[derive(Default)]
+struct Registries {
+    children: Vec<Weak<Inner>>,
+    activate: Vec<(u64, Callback)>,
+    cleanup: Vec<(u64, Callback)>,
+    contexts: Vec<(TypeId, Rc<dyn Any>)>,
 }
 
 struct Inner {
@@ -24,20 +38,21 @@ struct Inner {
     #[cfg(feature = "dom")]
     mount_ready: Cell<bool>,
     parent: Option<Weak<Inner>>,
-    children: RefCell<Vec<Weak<Inner>>>,
     dead_children: Cell<usize>,
     next: Cell<u64>,
-    activate: RefCell<BTreeMap<u64, Callback>>,
-    cleanup: RefCell<BTreeMap<u64, Callback>>,
-    contexts: RefCell<BTreeMap<TypeId, Rc<dyn Any>>>,
+    // Always taken in `invalidate` before `Owner::drop` releases `Inner`, and
+    // never repopulated after disposal, keeping `Rc<Inner>::drop_slow` minimal.
+    registries: ManuallyDrop<RefCell<Option<Box<Registries>>>>,
 }
 
 // Inner, rather than Owner, accounts for expiry: callbacks can temporarily
 // retain an Inner while a unique Owner is being dropped.
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Some(parent) = self.parent.as_ref().and_then(Weak::upgrade) {
-            parent.dead_children.set(parent.dead_children.get() + 1);
+        if CHILDREN_USED.load(Ordering::Relaxed) {
+            if let Some(parent) = self.parent.as_ref().and_then(Weak::upgrade) {
+                parent.dead_children.set(parent.dead_children.get() + 1);
+            }
         }
     }
 }
@@ -96,10 +111,18 @@ pub struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
-            let removed = if self.activation {
-                owner.activate.borrow_mut().remove(&self.id)
-            } else {
-                owner.cleanup.borrow_mut().remove(&self.id)
+            let removed = {
+                let mut slot = owner.registries.borrow_mut();
+                slot.as_mut().and_then(|reg| {
+                    let list = if self.activation {
+                        &mut reg.activate
+                    } else {
+                        &mut reg.cleanup
+                    };
+                    list.binary_search_by_key(&self.id, |(id, _)| *id)
+                        .ok()
+                        .map(|index| list.remove(index))
+                })
             };
             drop(removed);
         }
@@ -117,52 +140,53 @@ impl Owner {
     /// [`Self::commit`]. Ordinary [`crate::effect`] calls still run immediately;
     /// explicitly use [`crate::coherence::prepare_state`] to defer candidate
     /// constructor effects.
+    #[inline(never)]
     pub fn new() -> Self {
-        Self::create(None)
+        Self::allocate(None)
     }
 
     /// Prepare a child. It activates only after both it and its ancestors commit.
     /// An expired parent produces a disposed child.
+    #[inline(never)]
     pub fn child(parent: &OwnerHandle) -> Self {
-        Self::create(Some(parent.0.clone()))
+        CHILDREN_USED.store(true, Ordering::Relaxed);
+        let owner = Self::allocate(Some(parent.0.clone()));
+        if let Some(parent) = parent
+            .0
+            .upgrade()
+            .filter(|p| p.status.get() != Status::Disposed)
+        {
+            let mut slot = parent.registries.borrow_mut();
+            let children = &mut slot
+                .get_or_insert_with(|| Box::new(Registries::default()))
+                .children;
+            // Reclaim weak tombstones only when they occupy at least half
+            // the registry. Scanning on every insertion makes a wide tree
+            // quadratic; this threshold amortizes scans over dead children.
+            if parent.dead_children.get() >= 32 && parent.dead_children.get() >= children.len() / 2
+            {
+                children.retain(|child| child.strong_count() != 0);
+                parent.dead_children.set(0);
+            }
+            children.push(Rc::downgrade(&owner.0));
+        } else {
+            owner.0.status.set(Status::Disposed);
+        }
+        owner
     }
 
-    fn create(parent: Option<Weak<Inner>>) -> Self {
-        let owner = Self(Rc::new(Inner {
+    fn allocate(parent: Option<Weak<Inner>>) -> Self {
+        Self(Rc::new(Inner {
             status: Cell::new(Status::Prepared),
             committed: Cell::new(false),
             activated: Cell::new(false),
             #[cfg(feature = "dom")]
             mount_ready: Cell::new(false),
             parent,
-            children: RefCell::new(Vec::new()),
             dead_children: Cell::new(0),
             next: Cell::new(0),
-            activate: RefCell::new(BTreeMap::new()),
-            cleanup: RefCell::new(BTreeMap::new()),
-            contexts: RefCell::new(BTreeMap::new()),
-        }));
-        if let Some(parent) = &owner.0.parent {
-            if let Some(parent) = parent
-                .upgrade()
-                .filter(|p| p.status.get() != Status::Disposed)
-            {
-                let mut children = parent.children.borrow_mut();
-                // Reclaim weak tombstones only when they occupy at least half
-                // the registry. Scanning on every insertion makes a wide tree
-                // quadratic; this threshold amortizes scans over dead children.
-                if parent.dead_children.get() >= 32
-                    && parent.dead_children.get() >= children.len() / 2
-                {
-                    children.retain(|child| child.strong_count() != 0);
-                    parent.dead_children.set(0);
-                }
-                children.push(Rc::downgrade(&owner.0));
-            } else {
-                owner.0.status.set(Status::Disposed);
-            }
-        }
-        owner
+            registries: ManuallyDrop::new(RefCell::new(None)),
+        }))
     }
 
     pub fn handle(&self) -> OwnerHandle {
@@ -200,75 +224,121 @@ impl Owner {
 
     /// Invalidate the whole subtree before calling any cleanup. Reentrant and
     /// idempotent. Cleanup is synchronous; it cannot await task termination.
+    #[inline(never)]
     pub fn dispose(&self) {
-        let mut callbacks = Vec::new();
-        invalidate(&self.0, &mut callbacks);
-        for callback in callbacks {
-            callback();
+        if !CHILDREN_USED.load(Ordering::Relaxed)
+            && !ACTIVATE_USED.load(Ordering::Relaxed)
+            && !CLEANUP_USED.load(Ordering::Relaxed)
+            && !CONTEXTS_USED.load(Ordering::Relaxed)
+        {
+            self.0.status.set(Status::Disposed);
+            return;
+        }
+        let mut deferred = Vec::new();
+        invalidate(&self.0, &mut deferred);
+        for action in deferred {
+            match action {
+                Deferred::Cleanup(callback) => callback(),
+                Deferred::Activations(list) => drop(list),
+                Deferred::Contexts(list) => drop(list),
+            }
         }
     }
 }
 
+enum Deferred {
+    Cleanup(Callback),
+    Activations(Vec<(u64, Callback)>),
+    Contexts(Vec<(TypeId, Rc<dyn Any>)>),
+}
+
 impl Drop for Owner {
+    #[inline(never)]
     fn drop(&mut self) {
         self.dispose();
     }
 }
 
+#[inline(never)]
 fn activate(inner: &Rc<Inner>) {
     if inner.status.get() != Status::Prepared || !inner.committed.get() {
         return;
     }
-    if let Some(parent) = &inner.parent {
-        if !parent
-            .upgrade()
-            .is_some_and(|p| p.status.get() == Status::Active)
-        {
-            return;
+    if CHILDREN_USED.load(Ordering::Relaxed) {
+        if let Some(parent) = &inner.parent {
+            if !parent
+                .upgrade()
+                .is_some_and(|p| p.status.get() == Status::Active)
+            {
+                return;
+            }
         }
     }
     inner.status.set(Status::Active);
     inner.activated.set(true);
-    let callbacks = inner.activate.take();
-    for callback in callbacks.into_values() {
-        if inner.status.get() == Status::Active {
-            callback();
+    if ACTIVATE_USED.load(Ordering::Relaxed) {
+        let callbacks = inner
+            .registries
+            .borrow_mut()
+            .as_mut()
+            .map(|reg| std::mem::take(&mut reg.activate))
+            .unwrap_or_default();
+        for (_, callback) in callbacks {
+            if inner.status.get() == Status::Active {
+                callback();
+            }
         }
     }
-    let children = inner.children.borrow().clone();
-    for child in children.into_iter().filter_map(|child| child.upgrade()) {
-        activate(&child);
+    if CHILDREN_USED.load(Ordering::Relaxed) {
+        let children = inner
+            .registries
+            .borrow()
+            .as_ref()
+            .filter(|reg| !reg.children.is_empty())
+            .map(|reg| reg.children.clone())
+            .unwrap_or_default();
+        for child in children {
+            if let Some(child) = child.upgrade() {
+                activate(&child);
+            }
+        }
     }
 }
 
-fn invalidate(inner: &Rc<Inner>, callbacks: &mut Vec<Callback>) {
+#[inline(never)]
+fn invalidate(inner: &Rc<Inner>, deferred: &mut Vec<Deferred>) {
     if inner.status.replace(Status::Disposed) == Status::Disposed {
         return;
     }
-    // Most owners register nothing; skip their empty registries.
+    let Some(reg) = inner.registries.borrow_mut().take() else {
+        return;
+    };
+    let Registries {
+        children,
+        activate,
+        cleanup,
+        contexts,
+    } = *reg;
     // Hold discarded activation callbacks until the entire tree is invalid.
-    if !inner.activate.borrow().is_empty() {
-        let activations = inner.activate.take();
-        callbacks.push(Box::new(move || drop(activations)));
+    if ACTIVATE_USED.load(Ordering::Relaxed) && !activate.is_empty() {
+        deferred.push(Deferred::Activations(activate));
     }
-    if !inner.cleanup.borrow().is_empty() {
-        callbacks.extend(inner.cleanup.take().into_values());
+    if CLEANUP_USED.load(Ordering::Relaxed) {
+        for (_, callback) in cleanup {
+            deferred.push(Deferred::Cleanup(callback));
+        }
     }
-    if !inner.children.borrow().is_empty() {
-        for child in inner
-            .children
-            .take()
-            .into_iter()
-            .filter_map(|c| c.upgrade())
-        {
-            invalidate(&child, callbacks);
+    if CHILDREN_USED.load(Ordering::Relaxed) {
+        for child in children {
+            if let Some(child) = child.upgrade() {
+                invalidate(&child, deferred);
+            }
         }
     }
     // Defer destructors until the whole tree is invalid. Release a provider
     // after its children's cleanup callbacks have run.
-    if !inner.contexts.borrow().is_empty() {
-        let contexts = inner.contexts.take();
-        callbacks.push(Box::new(move || drop(contexts)));
+    if CONTEXTS_USED.load(Ordering::Relaxed) && !contexts.is_empty() {
+        deferred.push(Deferred::Contexts(contexts));
     }
 }
 
@@ -290,6 +360,7 @@ impl OwnerHandle {
     /// Supply a value once on this owner. Descendants resolve the nearest key.
     /// This is not reactive registration: supply a signal for changing state.
     pub fn provide<K: ContextKey>(&self, value: K::Value) -> Result<(), ContextError> {
+        CONTEXTS_USED.store(true, Ordering::Relaxed);
         let Some(inner) = self
             .0
             .upgrade()
@@ -298,11 +369,15 @@ impl OwnerHandle {
             return Err(ContextError::Disposed);
         };
         // A rejected value is dropped after this local registry borrow.
-        let mut contexts = inner.contexts.borrow_mut();
-        if contexts.contains_key(&TypeId::of::<K>()) {
+        let mut slot = inner.registries.borrow_mut();
+        let contexts = &mut slot
+            .get_or_insert_with(|| Box::new(Registries::default()))
+            .contexts;
+        let key = TypeId::of::<K>();
+        if contexts.iter().any(|(existing, _)| *existing == key) {
             return Err(ContextError::AlreadyProvided);
         }
-        contexts.insert(TypeId::of::<K>(), Rc::new(value));
+        contexts.push((key, Rc::new(value)));
         Ok(())
     }
 
@@ -311,12 +386,21 @@ impl OwnerHandle {
     /// An obtained `Rc` can outlive the provider like any ordinary Rust value;
     /// disposal prevents further lookup and releases the owner's reference.
     pub fn context<K: ContextKey>(&self) -> Option<Rc<K::Value>> {
+        if !CONTEXTS_USED.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut current = self.0.upgrade();
         while let Some(inner) = current {
             if inner.status.get() == Status::Disposed {
                 return None;
             }
-            let value = inner.contexts.borrow().get(&TypeId::of::<K>()).cloned();
+            let key = TypeId::of::<K>();
+            let value = inner.registries.borrow().as_ref().and_then(|reg| {
+                reg.contexts
+                    .iter()
+                    .find(|(existing, _)| *existing == key)
+                    .map(|(_, value)| value.clone())
+            });
             if let Some(value) = value {
                 return Some(
                     value
@@ -362,10 +446,12 @@ impl OwnerHandle {
     }
     /// Run on activation (immediately if active). Does not run after disposal.
     pub fn on_activate(&self, callback: impl FnOnce() + 'static) -> Registration {
+        ACTIVATE_USED.store(true, Ordering::Relaxed);
         self.register(Box::new(callback), true)
     }
     /// Run once on disposal (immediately if already disposed).
     pub fn on_cleanup(&self, callback: impl FnOnce() + 'static) -> Registration {
+        CLEANUP_USED.store(true, Ordering::Relaxed);
         self.register(Box::new(callback), false)
     }
     fn register(&self, callback: Callback, activation: bool) -> Registration {
@@ -390,10 +476,20 @@ impl OwnerHandle {
             (true, Status::Active) | (false, Status::Disposed) => callback(),
             (true, Status::Disposed) => {}
             (true, Status::Prepared) => {
-                inner.activate.borrow_mut().insert(id, callback);
+                inner
+                    .registries
+                    .borrow_mut()
+                    .get_or_insert_with(|| Box::new(Registries::default()))
+                    .activate
+                    .push((id, callback));
             }
             (false, _) => {
-                inner.cleanup.borrow_mut().insert(id, callback);
+                inner
+                    .registries
+                    .borrow_mut()
+                    .get_or_insert_with(|| Box::new(Registries::default()))
+                    .cleanup
+                    .push((id, callback));
             }
         }
         registration.id = id;
@@ -413,7 +509,17 @@ mod registry_tests {
             drop(Owner::child(&parent.handle()));
         }
         let last = Owner::child(&parent.handle());
-        assert!(parent.0.children.borrow().len() <= 34);
+        assert!(
+            parent
+                .0
+                .registries
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .children
+                .len()
+                <= 34
+        );
         let calls = Rc::new(RefCell::new(Vec::new()));
         let registrations: Vec<_> = [&first, &last]
             .into_iter()

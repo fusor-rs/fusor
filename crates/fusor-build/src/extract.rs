@@ -7,7 +7,7 @@ use html5gum::{StartTag, Token};
 /// Rust, decoding HTML entities in code, or serializing it through an HTML DOM.
 /// Standard HTML script-content rules apply, including the `</script>` delimiter.
 pub fn extract(source: &str) -> Result<Page, ExtractError> {
-    let page = extract_from(source, ComponentId::new(0), false)?;
+    let page = extract_from(source, ComponentId::new(0), false, true)?;
     // Without a script there is nowhere to declare state; compile_app() allows it
     // for templates included from ordinary Rust modules.
     if page.component_count > 0 && page.blocks.is_empty() {
@@ -25,6 +25,7 @@ pub(crate) fn extract_from(
     source: &str,
     first_component: ComponentId,
     embedded_templates: bool,
+    allow_coherent: bool,
 ) -> Result<Page, ExtractError> {
     let scripts = scan_scripts(source)?;
     let mut rust = line_preserved_rust(source, &scripts.blocks);
@@ -34,6 +35,7 @@ pub(crate) fn extract_from(
         &mut rust,
         first_component,
         embedded_templates,
+        allow_coherent,
     )?;
     let mut edits = compiled.edits;
     edits.extend(scripts.blocks.iter().map(|block| bindings::Edit {

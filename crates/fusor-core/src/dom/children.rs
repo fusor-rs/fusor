@@ -16,7 +16,7 @@ impl Scope {
             }
             child.finish_prepare()?;
             child.try_commit()?;
-            self.children.push(child);
+            self.push_child(child);
         } else if self.is_hydrating() && !target.is_empty()? {
             return Err(JsValue::from_str(
                 "server children differ from browser children",

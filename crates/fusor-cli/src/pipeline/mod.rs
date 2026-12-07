@@ -6,6 +6,7 @@ pub(crate) mod declarations;
 pub(crate) mod diagnostics;
 pub(crate) mod html;
 pub(crate) mod islands;
+pub(crate) mod js;
 pub(crate) mod manifest;
 pub(crate) mod pages;
 pub(crate) mod publish;

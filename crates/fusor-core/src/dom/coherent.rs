@@ -10,8 +10,31 @@ use crate::{
     ContextKey, OwnerHandle,
     coherence::{AsyncBoundary, Attempt, Error, Publication},
 };
-use std::{any::Any, cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use web_sys::{Element, Event, Node, Text};
+
+type MountTreeHook = fn(&Scope, Option<&OwnerHandle>) -> Option<Rc<dyn Any>>;
+
+struct CoherentHooks {
+    parent_is_coherent: fn(Option<&OwnerHandle>) -> bool,
+    mount_tree: MountTreeHook,
+}
+
+const HOOKS: CoherentHooks = CoherentHooks {
+    parent_is_coherent: lookup_parent_is_coherent,
+    mount_tree: lookup_mount_tree,
+};
+
+static COHERENT_DOM_USED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static ACTIVE_HOOKS: Cell<Option<&'static CoherentHooks>> = const { Cell::new(None) };
+}
 
 type Renderer = dyn Fn(&mut Frame<'_>) -> Result<(), Error>;
 
@@ -21,9 +44,9 @@ pub struct RenderSlot<'a, T> {
     pub index: usize,
     pub target: &'a T,
 }
-struct Context;
-impl ContextKey for Context {
-    type Value = BoundaryContext;
+struct CoherentFactory;
+impl ContextKey for CoherentFactory {
+    type Value = Box<dyn Fn(&Scope) -> Rc<dyn Any>>;
 }
 
 #[derive(Clone)]
@@ -47,7 +70,7 @@ pub(super) struct Tree {
     context: BoundaryContext,
     owner: OwnerHandle,
     renderer: RefCell<Option<Rc<Renderer>>>,
-    slots: RefCell<BTreeMap<SlotId, Rc<dyn Any>>>,
+    slots: RefCell<Vec<(SlotId, Rc<dyn Any>)>>,
     listeners: RefCell<Vec<Listener>>,
 }
 
@@ -55,34 +78,60 @@ impl Tree {
     fn new(scope: &Scope, context: BoundaryContext, renderer: Option<Rc<Renderer>>) -> Rc<Self> {
         Rc::new(Self {
             root: scope.root.clone(),
-            fragment: scope.fragment.clone(),
+            fragment: scope.fragment().cloned(),
             context,
             owner: scope.owner(),
             renderer: RefCell::new(renderer),
-            slots: RefCell::new(BTreeMap::new()),
+            slots: RefCell::new(Vec::new()),
             listeners: RefCell::new(Vec::new()),
         })
     }
 }
 
-// Query only inherited metadata. Integration setup still follows successful
-// native validation in the descriptor preparation entry point.
-pub(super) fn parent_is_coherent(parent: Option<&OwnerHandle>) -> bool {
+fn lookup_parent_is_coherent(parent: Option<&OwnerHandle>) -> bool {
     parent
-        .and_then(|owner| owner.context::<Context>())
+        .and_then(|owner| owner.context::<CoherentFactory>())
         .is_some()
 }
 
+fn lookup_mount_tree(scope: &Scope, parent: Option<&OwnerHandle>) -> Option<Rc<dyn Any>> {
+    parent
+        .and_then(|owner| owner.context::<CoherentFactory>())
+        .map(|factory| (factory)(scope))
+}
+
+// Query only inherited metadata. Integration setup still follows successful
+// native validation in the descriptor preparation entry point.
+#[inline]
+pub(super) fn parent_is_coherent(parent: Option<&OwnerHandle>) -> bool {
+    COHERENT_DOM_USED.load(Ordering::Relaxed)
+        && ACTIVE_HOOKS
+            .get()
+            .is_some_and(|hooks| (hooks.parent_is_coherent)(parent))
+}
+
 impl Scope {
+    #[inline]
     pub(super) fn prepare_coherent(&mut self, parent: Option<&OwnerHandle>) {
-        self.render_tree = parent
-            .and_then(|owner| owner.context::<Context>())
-            .map(|context| Tree::new(self, (*context).clone(), None));
+        if COHERENT_DOM_USED.load(Ordering::Relaxed) {
+            if let Some(hooks) = ACTIVE_HOOKS.get() {
+                let tree = (hooks.mount_tree)(self, parent);
+                self.set_render_tree(tree);
+            }
+        }
+    }
+
+    pub(super) fn coherent_tree(&self) -> Option<Rc<Tree>> {
+        self.render_tree()
+            .and_then(|tree| tree.clone().downcast::<Tree>().ok())
     }
 
     #[doc(hidden)]
+    #[inline]
     pub fn is_coherent(&self) -> bool {
-        self.render_tree.is_some()
+        COHERENT_DOM_USED.load(Ordering::Relaxed)
+            && ACTIVE_HOOKS.get().is_some()
+            && self.render_tree().is_some()
     }
 
     #[doc(hidden)]
@@ -91,8 +140,7 @@ impl Scope {
         render: impl Fn(&mut Frame<'_>) -> Result<(), Error> + 'static,
     ) {
         *self
-            .render_tree
-            .as_ref()
+            .coherent_tree()
             .expect("coherent scope")
             .renderer
             .borrow_mut() = Some(Rc::new(render));
@@ -105,6 +153,8 @@ impl Scope {
         boundary: AsyncBoundary,
         render: impl Fn(&mut Frame<'_>) -> Result<(), Error> + 'static,
     ) -> Result<(), JsValue> {
+        COHERENT_DOM_USED.store(true, Ordering::Relaxed);
+        ACTIVE_HOOKS.set(Some(&HOOKS));
         if self.is_coherent() {
             return Err(JsValue::from_str(
                 "nested coherent boundaries are unsupported",
@@ -119,12 +169,15 @@ impl Scope {
             boundary: boundary.clone(),
             overlay: overlay.clone(),
         };
+        let factory_context = context.clone();
         region
             .owner()
-            .provide::<Context>(context.clone())
+            .provide::<CoherentFactory>(Box::new(move |scope| {
+                Tree::new(scope, factory_context.clone(), None)
+            }))
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         let tree = Tree::new(&region, context, Some(Rc::new(render)));
-        region.render_tree = Some(tree.clone());
+        region.set_render_tree(Some(tree.clone()));
         let captured_root = root.clone();
         let mounted = boundary
             .attach(&region.owner(), move |attempt| {
@@ -140,7 +193,7 @@ impl Scope {
         // Region has no ordinary DOM side effects. New descendants remain
         // prepared until their publication's finish phase.
         region.try_commit()?;
-        self.children.push(region);
+        self.push_child(region);
         Ok(())
     }
 }
@@ -357,11 +410,11 @@ impl Frame<'_> {
         let owner = self.tree.owner.clone();
         let boundary = self.tree.context.boundary.clone();
         let active = move || owner.is_active() && boundary.is_interactive();
-        let listener = Listener::batched(
-            super::ListenerTarget::Node(node.clone().into()),
+        let listener = Listener::batched_node(
+            node.clone().into(),
             event,
-            active,
-            handler,
+            Box::new(active),
+            Box::new(handler),
         )
         .map_err(error)?;
         self.listeners.push(listener);

@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{cmp::Ordering, ops::Range};
 
 /// The previous position of a row that was just rendered and is not yet in
 /// the list. Such a row is never stationary: it always needs an insertion.
@@ -11,50 +11,65 @@ pub(super) const NEW: usize = usize::MAX;
 /// run of previous positions: those rows are already in relative order, so
 /// each unmarked row needs exactly one move or insertion. When several runs
 /// are equally long, which one is marked is unspecified.
+#[inline(never)]
 pub(super) fn stationary(positions: &[usize]) -> Vec<bool> {
-    let existing = |position: &usize| *position != NEW;
-    // Rows were only added or removed: every existing row stays, in O(n).
-    if positions
-        .iter()
-        .filter(|position| existing(position))
-        .is_sorted_by(|left, right| left < right)
-    {
-        return positions.iter().map(existing).collect();
+    let mut sorted = true;
+    let mut last = 0usize;
+    let mut has_last = false;
+    for &position in positions {
+        if position == NEW {
+            continue;
+        }
+        if has_last && last >= position {
+            sorted = false;
+            break;
+        }
+        last = position;
+        has_last = true;
+    }
+    let mut stationary = vec![false; positions.len()];
+    if sorted {
+        for (slot, &position) in stationary.iter_mut().zip(positions) {
+            *slot = position != NEW;
+        }
+        return stationary;
     }
     // Patience sorting in O(n log n). `tails[k]` is the row that ends the
     // increasing run of length k + 1 with the smallest last position so far;
     // `predecessor[row]` is the row before it in the best run ending at `row`.
     let mut tails: Vec<usize> = Vec::new();
-    let mut predecessor: Vec<Option<usize>> = vec![None; positions.len()];
-    for (row, position) in positions.iter().enumerate() {
-        if !existing(position) {
+    let mut predecessor: Vec<usize> = vec![NEW; positions.len()];
+    for (row, &position) in positions.iter().enumerate() {
+        if position == NEW {
             continue;
         }
         // Rows mostly keep their relative order: extending the longest run
         // needs no search, which keeps a few moves among many rows linear.
-        let extends = tails.last().is_none_or(|&tail| positions[tail] < *position);
+        let extends = tails.last().is_none_or(|&tail| positions[tail] < position);
         let length = if extends {
             tails.len()
         } else {
-            tails.partition_point(|&tail| positions[tail] < *position)
+            tails.partition_point(|&tail| positions[tail] < position)
         };
-        predecessor[row] = length.checked_sub(1).map(|shorter| tails[shorter]);
+        if length > 0 {
+            predecessor[row] = tails[length - 1];
+        }
         if length == tails.len() {
             tails.push(row);
         } else {
             tails[length] = row;
         }
     }
-    let mut stationary = vec![false; positions.len()];
-    let run = std::iter::successors(tails.last().copied(), |&row| predecessor[row]);
-    for row in run {
-        stationary[row] = true;
+    let mut cursor = tails.last().copied().unwrap_or(NEW);
+    while cursor != NEW {
+        stationary[cursor] = true;
+        cursor = predecessor[cursor];
     }
     stationary
 }
 
 /// Initialize positions for matching ends, leaving both middle ranges unresolved.
-#[inline(always)]
+#[cfg(test)]
 fn matching_edges<K: PartialEq>(
     previous: &[K],
     next: &[K],
@@ -85,6 +100,7 @@ fn matching_edges<K: PartialEq>(
 /// distinct keys. Keys that keep their index, including an unchanged prefix
 /// and suffix, match without a search; the remaining previous keys are looked
 /// up among the next keys.
+#[cfg(test)]
 pub(super) fn previous_positions<K: Ord>(previous: &[K], next: &SortedKeys<'_, K>) -> Vec<usize> {
     let keys = next.all;
     let (mut positions, previous_middle, next_middle) = matching_edges(previous, keys);
@@ -108,8 +124,8 @@ pub(super) fn previous_positions<K: Ord>(previous: &[K], next: &SortedKeys<'_, K
     positions
 }
 
-/// Unmatched keys that [`small_edit`] resolves directly. Beyond this, sorting
-/// every key is cheaper than the per-key work.
+/// Unmatched keys that small-edit planning resolves directly. Beyond this,
+/// sorting every key is cheaper than the per-key work.
 const SMALL_EDIT: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -118,115 +134,275 @@ pub(super) struct EditPlan {
     pub removed: Vec<usize>,
 }
 
-/// A small edit to `previous`, planned without sorting every key: the
-/// previous position of each `next` key (or [`NEW`]) and the previous indices
-/// whose keys are gone. `known` answers whether a key is among `previous`.
-/// `None` when too many keys changed; `Some(Err(()))` for a duplicate key.
+trait KeyCompare {
+    fn prev_len(&self) -> usize;
+    fn next_len(&self) -> usize;
+    fn cmp_next(&self, a: usize, b: usize) -> Ordering;
+    fn cmp_next_prev(&self, next: usize, prev: usize) -> Ordering;
+    fn prev_contains_next(&self, next: usize) -> bool;
+}
+
+/// Plan a keyed list transition from `previous` (distinct keys) to `next`.
+/// Returns `Err(())` when `next` contains duplicate keys.
+pub(super) fn plan<K: Ord>(previous: &[K], next: &[K]) -> Result<EditPlan, ()> {
+    struct SliceKeys<'a, K>(&'a [K], &'a [K]);
+    impl<K: Ord> KeyCompare for SliceKeys<'_, K> {
+        fn prev_len(&self) -> usize {
+            self.0.len()
+        }
+        fn next_len(&self) -> usize {
+            self.1.len()
+        }
+        fn cmp_next(&self, a: usize, b: usize) -> Ordering {
+            self.1[a].cmp(&self.1[b])
+        }
+        fn cmp_next_prev(&self, next: usize, prev: usize) -> Ordering {
+            self.1[next].cmp(&self.0[prev])
+        }
+        fn prev_contains_next(&self, next: usize) -> bool {
+            self.0.contains(&self.1[next])
+        }
+    }
+    plan_with(&SliceKeys(previous, next))
+}
+
+fn has_duplicate(indices: &[usize], keys: &dyn KeyCompare) -> bool {
+    indices
+        .windows(2)
+        .any(|pair| keys.cmp_next(pair[0], pair[1]) == Ordering::Equal)
+}
+
+fn find_prev(indices: &[usize], prev: usize, keys: &dyn KeyCompare) -> Option<usize> {
+    indices
+        .binary_search_by(|&next| keys.cmp_next_prev(next, prev))
+        .ok()
+}
+
+#[inline(never)]
+fn plan_with(keys: &dyn KeyCompare) -> Result<EditPlan, ()> {
+    let (old, new) = (keys.prev_len(), keys.next_len());
+    let mut prefix = 0;
+    while prefix < old && prefix < new && keys.cmp_next_prev(prefix, prefix) == Ordering::Equal {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    let rem_old = old - prefix;
+    let rem_new = new - prefix;
+    while suffix < rem_old
+        && suffix < rem_new
+        && keys.cmp_next_prev(new - 1 - suffix, old - 1 - suffix) == Ordering::Equal
+    {
+        suffix += 1;
+    }
+    let mut positions = vec![NEW; new];
+    for (index, position) in positions.iter_mut().enumerate().take(prefix) {
+        *position = index;
+    }
+    for offset in 1..=suffix {
+        positions[new - offset] = old - offset;
+    }
+    let prev_middle = prefix..old - suffix;
+    let next_middle = prefix..new - suffix;
+    if prev_middle.is_empty() && next_middle.is_empty() {
+        return Ok(EditPlan {
+            positions,
+            removed: Vec::new(),
+        });
+    }
+    if let Some(result) = plan_small_middle(&mut positions, &prev_middle, &next_middle, keys) {
+        return result.map(|removed| EditPlan { positions, removed });
+    }
+    let mut indices: Vec<usize> = (0..new).collect();
+    sort_indices(&mut indices, &mut |a, b| {
+        keys.cmp_next(a, b) == Ordering::Less
+    });
+    if has_duplicate(&indices, keys) {
+        return Err(());
+    }
+    let mut removed = Vec::new();
+    for index in prev_middle {
+        if next_middle.contains(&index) && keys.cmp_next_prev(index, index) == Ordering::Equal {
+            positions[index] = index;
+            continue;
+        }
+        match find_prev(&indices, index, keys) {
+            Some(slot) => positions[indices[slot]] = index,
+            None => removed.push(index),
+        }
+    }
+    Ok(EditPlan { positions, removed })
+}
+
+#[inline(never)]
+fn plan_small_middle(
+    positions: &mut [usize],
+    prev_middle: &Range<usize>,
+    next_middle: &Range<usize>,
+    keys: &dyn KeyCompare,
+) -> Option<Result<Vec<usize>, ()>> {
+    let mut unmatched_buf = [0usize; SMALL_EDIT];
+    let mut unmatched_len = 0usize;
+    for index in next_middle.clone() {
+        if prev_middle.contains(&index) && keys.cmp_next_prev(index, index) == Ordering::Equal {
+            positions[index] = index;
+        } else if unmatched_len == SMALL_EDIT {
+            return None;
+        } else {
+            unmatched_buf[unmatched_len] = index;
+            unmatched_len += 1;
+        }
+    }
+    let mut gone_buf = [0usize; SMALL_EDIT];
+    let mut gone_len = 0usize;
+    for index in prev_middle.clone() {
+        if !(next_middle.contains(&index) && keys.cmp_next_prev(index, index) == Ordering::Equal) {
+            if gone_len == SMALL_EDIT {
+                return None;
+            }
+            gone_buf[gone_len] = index;
+            gone_len += 1;
+        }
+    }
+    let unmatched = &mut unmatched_buf[..unmatched_len];
+    if unmatched.len() > 1 {
+        sort_indices(unmatched, &mut |a, b| keys.cmp_next(a, b) == Ordering::Less);
+        if has_duplicate(unmatched, keys) {
+            return Some(Err(()));
+        }
+    }
+    let mut removed = Vec::new();
+    for &index in &gone_buf[..gone_len] {
+        match find_prev(unmatched, index, keys) {
+            Some(slot) => positions[unmatched[slot]] = index,
+            None => removed.push(index),
+        }
+    }
+    for &index in unmatched.iter() {
+        if positions[index] == NEW && keys.prev_contains_next(index) {
+            return Some(Err(()));
+        }
+    }
+    Some(Ok(removed))
+}
+
+#[cfg(test)]
 pub(super) fn small_edit<K: Ord>(
     previous: &[K],
     next: &[K],
     known: impl Fn(&K) -> bool,
 ) -> Option<Result<EditPlan, ()>> {
-    let (mut positions, previous_middle, next_middle) = matching_edges(previous, next);
-    let kept = |index: usize| previous_middle.contains(&index) && previous[index] == next[index];
-    let mut unmatched = Vec::new();
-    for index in next_middle.clone() {
-        if kept(index) {
-            positions[index] = index;
-        } else if unmatched.len() == SMALL_EDIT {
-            return None;
-        } else {
-            unmatched.push(index);
+    let (mut positions, prev_middle, next_middle) = matching_edges(previous, next);
+    struct TestKeys<'a, K, F>(&'a [K], &'a [K], F);
+    impl<K: Ord, F: Fn(&K) -> bool> KeyCompare for TestKeys<'_, K, F> {
+        fn prev_len(&self) -> usize {
+            self.0.len()
+        }
+        fn next_len(&self) -> usize {
+            self.1.len()
+        }
+        fn cmp_next(&self, a: usize, b: usize) -> Ordering {
+            self.1[a].cmp(&self.1[b])
+        }
+        fn cmp_next_prev(&self, next: usize, prev: usize) -> Ordering {
+            self.1[next].cmp(&self.0[prev])
+        }
+        fn prev_contains_next(&self, next: usize) -> bool {
+            (self.2)(&self.1[next])
         }
     }
-    let mut gone = Vec::new();
-    for index in previous_middle {
-        if !(next_middle.contains(&index) && previous[index] == next[index]) {
-            if gone.len() == SMALL_EDIT {
-                return None;
-            }
-            gone.push(index);
-        }
-    }
-    // Matched keys are distinct: each has its own previous index. Unmatched
-    // keys must be distinct among themselves...
-    sort_few(&mut unmatched, next);
-    if unmatched
-        .windows(2)
-        .any(|pair| next[pair[0]] == next[pair[1]])
-    {
-        return Some(Err(()));
-    }
-    let mut claimed = vec![false; unmatched.len()];
-    let mut removed = Vec::new();
-    for index in gone {
-        match unmatched.binary_search_by(|&at| next[at].cmp(&previous[index])) {
-            Ok(slot) => {
-                positions[unmatched[slot]] = index;
-                claimed[slot] = true;
-            }
-            Err(_) => removed.push(index),
-        }
-    }
-    // ...and a key that no unmatched previous key claims is new, unless a
-    // matched previous key already has it.
-    for (slot, &index) in unmatched.iter().enumerate() {
-        if !claimed[slot] && known(&next[index]) {
-            return Some(Err(()));
-        }
-    }
-    Some(Ok(EditPlan { positions, removed }))
+    let result = plan_small_middle(
+        &mut positions,
+        &prev_middle,
+        &next_middle,
+        &TestKeys(previous, next, known),
+    )?;
+    Some(result.map(|removed| EditPlan { positions, removed }))
 }
 
-/// Order at most [`SMALL_EDIT`] indices by their keys, without instantiating
-/// a general sort for every key type.
-pub(super) fn sort_few<K: Ord>(indices: &mut [usize], keys: &[K]) {
-    for sorted in 1..indices.len() {
-        let mut at = sorted;
-        while at > 0 && keys[indices[at - 1]] > keys[indices[at]] {
-            indices.swap(at - 1, at);
-            at -= 1;
-        }
+/// Compact O(n log n) in-place heapsort. Avoids instantiating std's driftsort
+/// (~6 KB per key type) in Wasm binaries.
+pub(super) fn sort_by<T>(items: &mut [T], mut less: impl FnMut(&T, &T) -> bool) {
+    let len = items.len();
+    if len < 2 {
+        return;
+    }
+    let sift =
+        |items: &mut [T], mut root: usize, end: usize, less: &mut dyn FnMut(&T, &T) -> bool| {
+            loop {
+                let mut child = root * 2 + 1;
+                if child >= end {
+                    break;
+                }
+                if child + 1 < end && less(&items[child], &items[child + 1]) {
+                    child += 1;
+                }
+                if !less(&items[root], &items[child]) {
+                    break;
+                }
+                items.swap(root, child);
+                root = child;
+            }
+        };
+    for start in (0..len / 2).rev() {
+        sift(items, start, len, &mut less);
+    }
+    for end in (1..len).rev() {
+        items.swap(0, end);
+        sift(items, 0, end, &mut less);
     }
 }
 
-/// Borrowed uniqueness validation and a merge cursor for ascending map keys.
+/// Non-generic O(n log n) heapsort for index slices, shared across all key types.
+#[inline(never)]
+pub(super) fn sort_indices(indices: &mut [usize], less: &mut dyn FnMut(usize, usize) -> bool) {
+    sort_by(indices, |&a, &b| less(a, b));
+}
+
+/// Borrowed uniqueness validation and membership lookup for arbitrary `Ord` keys.
 /// Input order remains in the caller's original key vector.
 pub(super) struct SortedKeys<'a, K> {
     all: &'a [K],
-    keys: Vec<&'a K>,
+    indices: Vec<usize>,
+    #[cfg(test)]
     next: usize,
 }
 
 impl<'a, K: Ord> SortedKeys<'a, K> {
     pub(super) fn new(keys: &'a [K]) -> Option<Self> {
-        let mut sorted: Vec<_> = keys.iter().collect();
-        sorted.sort_unstable();
-        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        let mut indices: Vec<usize> = (0..keys.len()).collect();
+        sort_indices(&mut indices, &mut |a, b| keys[a] < keys[b]);
+        if indices
+            .windows(2)
+            .any(|pair| keys[pair[0]] == keys[pair[1]])
+        {
             return None;
         }
         Some(Self {
             all: keys,
-            keys: sorted,
+            indices,
+            #[cfg(test)]
             next: 0,
         })
     }
 
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.index_of(key).is_some()
+    }
+
     /// The index of `key` among the validated keys.
     pub(super) fn index_of(&self, key: &K) -> Option<usize> {
-        let found = self.keys[self.keys.binary_search(&key).ok()?];
-        // `found` borrows an element of `all`. Distinct zero-sized keys
-        // cannot exceed one, at index zero.
-        Some(match std::mem::size_of::<K>() {
-            0 => 0,
-            size => (found as *const K as usize - self.all.as_ptr() as usize) / size,
-        })
+        let slot = self
+            .indices
+            .binary_search_by(|&index| self.all[index].cmp(key))
+            .ok()?;
+        Some(self.indices[slot])
     }
 
     /// Queries must follow the same ascending order as BTreeMap::retain.
+    #[cfg(test)]
     pub(super) fn contains_next(&mut self, key: &K) -> bool {
-        while let Some(candidate) = self.keys.get(self.next) {
-            match (*candidate).cmp(key) {
+        while let Some(&index) = self.indices.get(self.next) {
+            match self.all[index].cmp(key) {
                 std::cmp::Ordering::Less => self.next += 1,
                 std::cmp::Ordering::Equal => return true,
                 std::cmp::Ordering::Greater => return false,
@@ -484,5 +660,28 @@ mod tests {
     fn insertions_are_never_stationary_and_deletion_gaps_do_not_move_survivors() {
         assert_eq!(stationary(&[0, NEW, 3, 7]), [true, false, true, true]);
         assert_eq!(stationary(&[NEW; 3]), [false; 3]);
+    }
+
+    #[test]
+    fn plan_matches_oracle_across_small_large_and_duplicate_inputs() {
+        let long: Vec<u16> = (0..200).collect();
+        let reversed: Vec<u16> = long.iter().rev().copied().collect();
+        let EditPlan { positions, removed } = plan(&long, &reversed).expect("reversed");
+        assert_eq!(positions, (0..200).rev().collect::<Vec<_>>());
+        assert!(removed.is_empty());
+
+        let half: Vec<u16> = (50..150).collect();
+        let EditPlan {
+            positions,
+            mut removed,
+        } = plan(&long, &half).expect("slice");
+        assert_eq!(positions, (50..150).collect::<Vec<_>>());
+        removed.sort();
+        let expected_removed: Vec<usize> = (0..50).chain(150..200).collect();
+        assert_eq!(removed, expected_removed);
+
+        let mut dup = reversed.clone();
+        dup[100] = dup[0];
+        assert_eq!(plan(&long, &dup), Err(()));
     }
 }

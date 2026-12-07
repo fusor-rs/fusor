@@ -12,9 +12,20 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
     rc::{Rc, Weak},
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+type MutationHook = fn(&str) -> bool;
+type PreparingHook = fn() -> Option<OwnerHandle>;
+
+static MUTATION_USED: AtomicBool = AtomicBool::new(false);
+static PREPARING_USED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static MUTATION_HOOK: Cell<Option<MutationHook>> = const { Cell::new(None) };
+    static PREPARING_HOOK: Cell<Option<PreparingHook>> = const { Cell::new(None) };
+}
 
 /// Version of the supported renderer preparation and coherent-read contract.
 ///
@@ -85,7 +96,7 @@ struct Inner {
     violation: RefCell<Option<Error>>,
     rejected_retry: Cell<Option<u64>>,
     inputs: RefCell<Versions>,
-    reads: RefCell<BTreeMap<u64, Rc<dyn ReadLease>>>,
+    reads: RefCell<Vec<(u64, Rc<dyn ReadLease>)>>,
     candidates: RefCell<Vec<Box<dyn FnOnce()>>>,
 }
 
@@ -121,7 +132,7 @@ impl AsyncBoundary {
             violation: RefCell::new(None),
             inputs: RefCell::new(Versions::default()),
             rejected_retry: Cell::new(None),
-            reads: RefCell::new(BTreeMap::new()),
+            reads: RefCell::new(Vec::new()),
             candidates: RefCell::new(Vec::new()),
         }))
     }
@@ -182,6 +193,8 @@ impl AsyncBoundary {
         owner: &OwnerHandle,
         evaluate: impl Fn(&Attempt) -> Result<Box<dyn Publication>, Error> + 'static,
     ) -> Result<BoundaryMount, Error> {
+        MUTATION_USED.store(true, Ordering::Relaxed);
+        MUTATION_HOOK.set(Some(evaluating_mutation));
         if !self.0.alive.get() || owner.is_disposed() {
             return Err("cannot attach a disposed async boundary".into());
         }
@@ -238,7 +251,7 @@ fn dispose(inner: &Inner) {
         return;
     }
     let reads = inner.reads.take();
-    for read in reads.into_values() {
+    for (_, read) in reads {
         read.cancel();
     }
     discard_candidates(inner);
@@ -271,7 +284,7 @@ pub struct Attempt {
     inner: Weak<Inner>,
     epoch: u64,
     pending: Cell<bool>,
-    reads: RefCell<BTreeMap<u64, Rc<dyn ReadLease>>>,
+    reads: RefCell<Vec<(u64, Rc<dyn ReadLease>)>>,
 }
 impl Attempt {
     /// A weak witness for declarations retained beyond the current evaluation.
@@ -315,7 +328,12 @@ impl Attempt {
     /// read declarations must use different IDs within a boundary. Re-registering
     /// the same declaration in one pass replaces its lease.
     pub fn register(&self, id: u64, lease: Rc<dyn ReadLease>) {
-        self.reads.borrow_mut().insert(id, lease);
+        let mut reads = self.reads.borrow_mut();
+        if let Some((_, existing)) = reads.iter_mut().find(|(existing, _)| *existing == id) {
+            *existing = lease;
+        } else {
+            reads.push((id, lease));
+        }
     }
     /// Wake this boundary after a read completes. Notifications from obsolete
     /// epochs or disposed boundaries are ignored. Adapters must separately guard
@@ -365,7 +383,7 @@ fn drive(inner: &Rc<Inner>, evaluate: &Evaluate) {
             .epoch
             .set(inner.epoch.get().checked_add(1).expect("attempt overflow"));
         let reads = inner.reads.take();
-        for read in reads.into_values() {
+        for (_, read) in reads {
             read.cancel();
         }
         discard_candidates(inner);
@@ -378,7 +396,7 @@ fn drive(inner: &Rc<Inner>, evaluate: &Evaluate) {
         inner: Rc::downgrade(inner),
         epoch: inner.epoch.get(),
         pending: Cell::new(false),
-        reads: RefCell::new(BTreeMap::new()),
+        reads: RefCell::new(Vec::new()),
     };
     EVALUATING.with(|stack| stack.borrow_mut().push(Rc::downgrade(inner)));
     EVALUATION_DEPTH.set(EVALUATION_DEPTH.get() + 1);
@@ -388,7 +406,7 @@ fn drive(inner: &Rc<Inner>, evaluate: &Evaluate) {
     let old = inner.reads.replace(attempt.reads.take());
     let removed: Vec<_> = old
         .into_iter()
-        .filter(|(id, _)| !inner.reads.borrow().contains_key(id))
+        .filter(|(id, _)| !inner.reads.borrow().iter().any(|(kept, _)| kept == id))
         .map(|(_, lease)| lease)
         .collect();
     for lease in removed {
@@ -455,7 +473,13 @@ fn publish_attempt(
 /// so the idle check inlines into callers.
 #[inline]
 pub(crate) fn mutation(operation: &str) -> bool {
-    EVALUATION_DEPTH.get() != 0 && evaluating_mutation(operation)
+    if !MUTATION_USED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(hook) = MUTATION_HOOK.get() else {
+        return false;
+    };
+    EVALUATION_DEPTH.get() != 0 && hook(operation)
 }
 
 #[cold]
@@ -472,8 +496,16 @@ fn evaluating_mutation(operation: &str) -> bool {
     })
 }
 
-pub(crate) fn preparing_owner() -> Option<OwnerHandle> {
+fn current_preparing_owner() -> Option<OwnerHandle> {
     PREPARING.with(|owner| owner.borrow().clone())
+}
+
+#[inline]
+pub(crate) fn preparing_owner() -> Option<OwnerHandle> {
+    if !PREPARING_USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    PREPARING_HOOK.get().and_then(|hook| hook())
 }
 
 /// Construct candidate state with effects gated by the supplied owner.
@@ -497,6 +529,8 @@ pub fn prepare_state<R>(owner: OwnerHandle, make: impl FnOnce(OwnerHandle) -> R)
             PREPARING.with(|owner| *owner.borrow_mut() = self.0.take());
         }
     }
+    PREPARING_USED.store(true, Ordering::Relaxed);
+    PREPARING_HOOK.set(Some(current_preparing_owner));
     let _restore = Restore(PREPARING.with(|previous| previous.replace(Some(owner.clone()))));
     make(owner)
 }

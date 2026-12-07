@@ -66,21 +66,75 @@ fn generate_sources(
     if templates.exists() {
         fs::remove_dir_all(&templates)?;
     }
+    let discovered = config.discover_sources(root)?;
+    let texts: Vec<(Source, String)> = discovered
+        .into_iter()
+        .map(|source| {
+            let text = fs::read_to_string(&source.canonical)?;
+            Ok((source, text))
+        })
+        .collect::<Result<_>>()?;
+    let allow_coherent = config.library || may_use_coherent(&texts);
     let mut generator = Generator {
         config,
         package_root: &package_root,
         out: &out,
         next_component: first_component,
         embedded_templates: false,
+        allow_coherent,
         linker: Linker::new(&package_root, &config.output, &out),
     };
     // Compiling a source writes nothing, so a rejected source leaves no new output.
-    let sources = config
-        .discover_sources(root)?
+    let sources = texts
         .into_iter()
-        .map(|source| generator.compile(source))
+        .map(|(source, text)| generator.compile(source, text))
         .collect::<Result<Vec<_>>>()?;
     Generated::write(out, package_root, sources)
+}
+
+/// Conservative check: skip unreachable coherent renderer emission in standalone
+/// applications that never declare an async boundary or invoke external components.
+fn may_use_coherent(sources: &[(Source, String)]) -> bool {
+    let mut declared = BTreeSet::new();
+    let mut invoked = BTreeSet::new();
+    for (_, text) in sources {
+        if text.contains("rust:async")
+            || text.contains("rust:await")
+            || text.contains("<Async")
+            || text.contains("<Await")
+        {
+            return true;
+        }
+        for token in html::tokens(text) {
+            let html5gum::Token::StartTag(tag) = token else {
+                continue;
+            };
+            if let Ok(name) = std::str::from_utf8(&tag.name) {
+                if name.starts_with(|ch: char| ch.is_ascii_uppercase())
+                    && !matches!(
+                        name,
+                        "App"
+                            | "If"
+                            | "Else"
+                            | "Match"
+                            | "Case"
+                            | "ForEach"
+                            | "Children"
+                            | "Router"
+                            | "Route"
+                    )
+                {
+                    invoked.insert(name.to_owned());
+                }
+            }
+            if let Some(value) = tag.attributes.get(b"rust:component".as_slice()) {
+                if let Ok(name) = std::str::from_utf8(value) {
+                    declared.insert(name.trim().to_owned());
+                }
+            }
+        }
+    }
+    invoked.iter().any(|name| !declared.contains(name))
 }
 
 struct Generator<'a> {
@@ -89,6 +143,7 @@ struct Generator<'a> {
     out: &'a Path,
     next_component: ComponentId,
     embedded_templates: bool,
+    allow_coherent: bool,
     linker: Linker<'a>,
 }
 
@@ -119,8 +174,13 @@ impl Generator<'_> {
             validate::component_file(text)
                 .map_err(|error| SourceError::extracted(html_path, error))?;
         }
-        let page = extract_from(text, self.next_component, self.embedded_templates)
-            .map_err(|error| SourceError::extracted(html_path, error))?;
+        let page = extract_from(
+            text,
+            self.next_component,
+            self.embedded_templates,
+            self.allow_coherent,
+        )
+        .map_err(|error| SourceError::extracted(html_path, error))?;
         let native = page.blocks.is_empty();
         if native && page.component_count == 0 {
             return Err(SourceError::new(
@@ -147,9 +207,8 @@ impl Generator<'_> {
         Ok(page)
     }
 
-    fn compile(&mut self, source: Source) -> Result<CompiledSource> {
+    fn compile(&mut self, source: Source, text: String) -> Result<CompiledSource> {
         let html_path = &source.canonical;
-        let text = fs::read_to_string(html_path)?;
         let mut page = self.extract(&source, &text)?;
         let native = page.blocks.is_empty();
         let rust_path = if native {

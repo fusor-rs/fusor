@@ -3,6 +3,27 @@ use super::{JsValue, Scope};
 use wasm_bindgen::JsCast;
 use web_sys::{Element, Node};
 
+pub(super) struct FragmentOps {
+    pub(super) insert: fn(&MountPoint, &Element, Option<&Node>) -> Result<(), JsValue>,
+    pub(super) remove: fn(&MountPoint),
+}
+
+pub(super) const FRAGMENT_OPS: FragmentOps = FragmentOps {
+    insert: insert_fragment,
+    remove: MountPoint::remove,
+};
+
+fn insert_fragment(
+    range: &MountPoint,
+    parent: &Element,
+    anchor: Option<&Node>,
+) -> Result<(), JsValue> {
+    for node in range.nodes()? {
+        super::strings::insert_before(parent, &node, anchor)?;
+    }
+    Ok(())
+}
+
 /// A handle to a range of sibling nodes between two comment anchors.
 ///
 /// A range is either an insertion slot, which a compiled template or
@@ -135,16 +156,6 @@ impl MountPoint {
         Ok(range)
     }
 
-    pub(super) fn first_element(&self) -> Result<Element, JsValue> {
-        let mut first = None;
-        self.walk(|node| {
-            if first.is_none() && node.node_type() == Node::ELEMENT_NODE {
-                first = Some(node.unchecked_into());
-            }
-        })?;
-        first.ok_or_else(|| JsValue::from_str("fragment row requires a native element"))
-    }
-
     pub(super) fn from_start(start: Node) -> Result<Self, JsValue> {
         let marker = start
             .node_value()
@@ -228,7 +239,7 @@ impl Scope {
     /// Whether this view is still in its detached preparation storage.
     pub fn is_detached(&self) -> bool {
         self.root.parent_node().is_none()
-            && self.fragment.as_ref().is_none_or(|range| {
+            && self.fragment().is_none_or(|range| {
                 range
                     .validate()
                     .is_ok_and(|parent| parent.is_same_node(Some(&self.root)))
@@ -236,21 +247,19 @@ impl Scope {
     }
 
     pub(super) fn validate_nodes(&self) -> Result<(), JsValue> {
-        if let Some(range) = &self.fragment {
+        if let Some(range) = self.fragment() {
             range.validate()?;
         }
         Ok(())
     }
 
     pub(super) fn first_node(&self) -> &Node {
-        self.fragment
-            .as_ref()
+        self.fragment()
             .map_or(self.root.as_ref(), |range| &range.start)
     }
 
     pub(super) fn last_node(&self) -> &Node {
-        self.fragment
-            .as_ref()
+        self.fragment()
             .map_or(self.root.as_ref(), |range| &range.end)
     }
 
@@ -259,10 +268,8 @@ impl Scope {
         parent: &Element,
         anchor: Option<&Node>,
     ) -> Result<(), JsValue> {
-        if let Some(range) = &self.fragment {
-            for node in range.nodes()? {
-                super::strings::insert_before(parent, &node, anchor)?;
-            }
+        if let (Some(range), Some(ops)) = (&self.fragment, self.fragment_ops) {
+            (ops.insert)(range, parent, anchor)?;
         } else {
             super::strings::insert_before(parent, &self.root, anchor)?;
         }
@@ -270,8 +277,8 @@ impl Scope {
     }
 
     pub(super) fn remove_nodes(&self) {
-        if let Some(range) = &self.fragment {
-            range.remove();
+        if let (Some(range), Some(ops)) = (&self.fragment, self.fragment_ops) {
+            (ops.remove)(range);
         } else {
             super::remove_tree(&self.root);
         }
@@ -297,7 +304,7 @@ impl Scope {
 
     /// Move this fragment scope's range to the end of `target`.
     pub(super) fn attach_fragment(&self, target: &MountPoint) -> Result<(), JsValue> {
-        if self.fragment.is_none() {
+        if self.fragment().is_none() {
             return Err(JsValue::from_str("expected a fragment scope"));
         }
         self.insert_before(&target.parent_element()?, Some(&target.end))

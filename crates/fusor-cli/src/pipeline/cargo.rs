@@ -139,14 +139,23 @@ fn compilation_command(
     } else {
         command.env_remove("FUSOR_WORKER_BUILD");
     }
+    let release_wasm_cdylib = matches!(mode, Mode::Build { release: true })
+        && project.config.delivery.is_none()
+        && worker.is_none();
     command.current_dir(&project.workspace).arg(match mode {
         Mode::Check => "check",
+        Mode::Build { .. } if release_wasm_cdylib => "rustc",
         Mode::Build { .. } => "build",
     });
     if let Some(delivery) = &project.config.delivery {
         command.args(["--bin", delivery.binary.as_deref().unwrap_or(&project.name)]);
     } else {
         command.args(["--lib", "--target", layout::TARGET]);
+        if release_wasm_cdylib {
+            // Building `rlib` alongside `cdylib` makes Cargo disable cross-crate
+            // LTO; emit only `cdylib` for release browser builds.
+            command.args(["--crate-type", "cdylib"]);
+        }
     }
     if let Some(threaded) = worker {
         command
@@ -163,10 +172,85 @@ fn compilation_command(
     command.arg("--message-format=json");
     if matches!(mode, Mode::Build { release: true }) {
         command.arg("--release");
+        if release_wasm_cdylib {
+            remap_release_paths(&mut command, &project.workspace, &project.target)?;
+        }
     }
     project.flags(cx, &mut command);
 
     Ok(command)
+}
+
+/// Strip local machine paths from panic locations in release Wasm binaries.
+fn remap_release_paths(
+    command: &mut std::process::Command,
+    workspace: &Path,
+    target: &Path,
+) -> Result {
+    let remaps = collect_path_remaps(workspace, target);
+    if remaps.is_empty() {
+        return Ok(());
+    }
+    if let Ok(mut flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        for remap in remaps {
+            if !flags.is_empty() {
+                flags.push('\x1f');
+            }
+            flags.push_str(&remap);
+        }
+        command.env("CARGO_ENCODED_RUSTFLAGS", flags);
+        return Ok(());
+    }
+    if std::env::var_os("RUSTFLAGS").is_some()
+        || std::env::var_os("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS").is_some()
+    {
+        return Ok(());
+    }
+    let key = format!("target.{:?}.rustflags", layout::TARGET);
+    command
+        .arg("--config")
+        .arg(format!("{key}={}", serde_json::to_string(&remaps)?));
+    Ok(())
+}
+
+fn collect_path_remaps(workspace: &Path, target: &Path) -> Vec<String> {
+    let mut remaps = Vec::new();
+    let mut push = |from: PathBuf, to: &str| {
+        if let Some(from) = from.to_str() {
+            remaps.push(format!("--remap-path-prefix={from}={to}"));
+        }
+    };
+    push(workspace.to_path_buf(), ".");
+    push(target.to_path_buf(), "t");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".cargo")))
+    {
+        let registry_src = cargo_home.join("registry/src");
+        push(registry_src.clone(), "c");
+        if let Ok(entries) = std::fs::read_dir(&registry_src) {
+            for entry in entries.flatten().filter(|e| e.path().is_dir()) {
+                push(entry.path(), "c");
+            }
+        }
+    }
+    if let Some(rustup_home) = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".rustup")))
+    {
+        let toolchains = rustup_home.join("toolchains");
+        push(toolchains.clone(), "r");
+        if let Ok(entries) = std::fs::read_dir(&toolchains) {
+            for entry in entries.flatten() {
+                let library = entry.path().join("lib/rustlib/src/rust/library");
+                if library.is_dir() {
+                    push(library, "s");
+                }
+            }
+        }
+    }
+    remaps
 }
 
 #[derive(Default, Deserialize)]

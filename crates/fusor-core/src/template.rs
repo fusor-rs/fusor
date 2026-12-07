@@ -36,6 +36,38 @@ impl fmt::Display for InvalidId {
 
 impl std::error::Error for InvalidId {}
 
+/// Append a base-10 unsigned integer without pulling in `core::fmt`.
+#[cfg(feature = "dom")]
+#[inline(never)]
+pub(crate) fn push_usize(output: &mut String, mut value: usize) {
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    let mut digits = [0u8; 20];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for &digit in &digits[index..] {
+        if let Some(&ch) = DIGITS.get(digit as usize) {
+            output.push_str(ch);
+        }
+    }
+}
+
+fn parse_canonical_usize(value: &str) -> Result<usize, InvalidId> {
+    if value.is_empty()
+        || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(InvalidId);
+    }
+    value.parse().map_err(|_| InvalidId)
+}
+
 macro_rules! identifier {
     ($name:ident) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,13 +93,7 @@ macro_rules! identifier {
             type Err = InvalidId;
 
             fn from_str(value: &str) -> Result<Self, Self::Err> {
-                if value.is_empty()
-                    || (value.len() > 1 && value.starts_with('0'))
-                    || !value.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    return Err(InvalidId);
-                }
-                value.parse().map(Self).map_err(|_| InvalidId)
+                parse_canonical_usize(value).map(Self)
             }
         }
     };
@@ -211,14 +237,39 @@ pub enum InputKind {
     Uneditable,
 }
 
+#[inline(never)]
+fn eq_ascii(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 impl InputKind {
     pub fn of(kind: &str) -> Self {
-        match kind.to_ascii_lowercase().as_str() {
-            "checkbox" => Self::Checkbox,
-            "radio" => Self::Radio,
-            "file" => Self::File,
-            "hidden" | "button" | "submit" | "reset" | "image" => Self::Uneditable,
-            _ => Self::Text,
+        const KINDS: [(&str, InputKind); 8] = [
+            ("checkbox", InputKind::Checkbox),
+            ("radio", InputKind::Radio),
+            ("file", InputKind::File),
+            ("hidden", InputKind::Uneditable),
+            ("button", InputKind::Uneditable),
+            ("submit", InputKind::Uneditable),
+            ("reset", InputKind::Uneditable),
+            ("image", InputKind::Uneditable),
+        ];
+        for (name, matched) in KINDS {
+            if eq_ascii(kind, name) {
+                return matched;
+            }
+        }
+        Self::Text
+    }
+
+    #[cfg(feature = "dom")]
+    pub(crate) fn debug_name(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Checkbox => "Checkbox",
+            Self::Radio => "Radio",
+            Self::File => "File",
+            Self::Uneditable => "Uneditable",
         }
     }
 }
